@@ -114,3 +114,13 @@ button.btn:disabled{opacity:.5;cursor:not-allowed}
 .answerRow.right{border-inline-start:4px solid #177245}
 .answerRow.wrong{border-inline-start:4px solid #b3261e}
 .answerRow p{margin:4px 0;line-height:1.8}
+.authToggle{display:grid;grid-template-columns:1fr 1fr;border:1.5px solid var(--line);border-radius:8px;overflow:hidden}
+.authToggle button{font:inherit;font-weight:800;padding:12px;background:#fff;color:var(--muted);border:0;cursor:pointer}
+.authToggle button.on{background:var(--wine);color:#fff}
+.authForm{display:grid;gap:16px}
+.regSubjects{border:1px solid var(--line);border-radius:8px;padding:16px;margin:0}
+.regSubjects legend{font-weight:800;color:var(--wine);padding:0 8px;font-size:14px}
+.regSubjects .checkGrid{margin-top:4px}
+.regSuccess{border:1.5px solid #bfe3cf;background:#f2fbf5;border-radius:10px;padding:22px;display:grid;gap:14px;line-height:1.9}
+.regSuccess p{margin:0}
+.reqActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
