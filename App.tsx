@@ -233,6 +233,7 @@ function Login({ db, onLogin }: { db: DB; onLogin: (u: User) => void }) {
       <label>كلمة السر<input dir="ltr" type="password" autoComplete="current-password" maxLength={LIMITS.password} value={password} onChange={e => setPassword(e.target.value)} required /></label>
       {err && <p className="err" role="alert">{err}</p>}
       <button className="btn full">دخول</button>
+      <p className="muted loginNote">إنشاء الحسابات وتسجيل الدكاترة والطلاب يتم بواسطة مسؤول النظام فقط؛ لا يوجد تسجيل ذاتي.</p>
     </form>
   </main>;
 }
@@ -256,7 +257,7 @@ function Admin({ db, setDb, me, say }: { db: DB; setDb: any; me: User; say: (m: 
 
   return <main className="wrap dash">
     <h2>لوحة المسؤول</h2><div className="rule" />
-    <Tabs tab={tab} setTab={setTab} tabs={[['overview', 'نظرة عامة'], ['assign', 'صلاحيات الدكاترة'], ['users', 'الدكاترة والطلاب'], ['subjects', 'المواد']]} />
+    <Tabs tab={tab} setTab={setTab} tabs={[['overview', 'نظرة عامة'], ['assign', 'صلاحيات الدكاترة'], ['users', 'الدكاترة والطلاب'], ['import', 'استيراد حسابات Excel'], ['subjects', 'المواد']]} />
     {tab === 'overview' && <>
       <div className="statRow">
         <Stat n={doctors.length} l="دكتور" /><Stat n={students.length} l="طالب" /><Stat n={db.subjects.length} l="مادة" />
@@ -277,8 +278,168 @@ function Admin({ db, setDb, me, say }: { db: DB; setDb: any; me: User; say: (m: 
       </article>)}
     </>}
     {tab === 'users' && <UsersAdmin db={db} setDb={setDb} me={me} say={say} toggleEnroll={toggleEnroll} />}
+    {tab === 'import' && <BulkImport db={db} setDb={setDb} me={me} say={say} />}
     {tab === 'subjects' && <SubjectsAdmin db={db} setDb={setDb} me={me} say={say} />}
   </main>;
+}
+
+type ImportRow = { row: number; name: string; email: string; role: 'doctor' | 'student'; password: string; generated: boolean; subjectCodes: string[]; subjectIds: string[] };
+type ImportError = { row: number; email: string; reason: string };
+
+function generatePassword() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  return 'TTU-' + [...bytes].map(b => alphabet[b % alphabet.length]).join('');
+}
+function downloadFile(name: string, blob: Blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function BulkImport({ db, setDb, me, say }: any) {
+  const [valid, setValid] = useState<ImportRow[]>([]);
+  const [errors, setErrors] = useState<ImportError[]>([]);
+  const [fileName, setFileName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState<ImportRow[] | null>(null);
+
+  const downloadTemplate = async () => {
+    const XLSX = await import('xlsx');
+    const rows = [
+      ['الاسم', 'الإيميل', 'الدور', 'كلمة السر', 'المواد'],
+      ['د. مثال للدكتور', 'doctor.example@ttu.edu.eg', 'دكتور', '', 'WOOD101, WOOD201'],
+      ['مثال للطالب', 'student.example@ttu.edu.eg', 'طالب', '', 'WOOD101, FOOD101'],
+    ];
+    const sheet = XLSX.utils.aoa_to_sheet(rows);
+    sheet['!cols'] = [{ wch: 28 }, { wch: 38 }, { wch: 14 }, { wch: 18 }, { wch: 30 }];
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book, sheet, 'الحسابات');
+    const out = XLSX.write(book, { bookType: 'xlsx', type: 'array' });
+    downloadFile('قالب-حسابات-TTU.xlsx', new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  };
+
+  const parseFile = async (file: File) => {
+    setDone(null); setValid([]); setErrors([]); setFileName(file.name);
+    if (!/\.(xlsx|csv)$/i.test(file.name)) { say('الملف لازم يكون Excel بصيغة xlsx أو CSV'); return; }
+    if (file.size > 2 * 1024 * 1024) { say('حجم الملف أكبر من 2 ميجا'); return; }
+    setBusy(true);
+    try {
+      const XLSX = await import('xlsx');
+      const book = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const sheet = book.Sheets[book.SheetNames[0]];
+      const raw: unknown[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', blankrows: false });
+      if (raw.length < 2) { say('الشيت فاضي أو مفيهوش صفوف بيانات'); return; }
+      if (raw.length - 1 > 1000) { say('الحد الأقصى 1000 حساب في المرة الواحدة'); return; }
+      const norm = (v: unknown) => String(v ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+      const aliases: Record<string, string[]> = {
+        name: ['الاسم', 'name', 'fullname'],
+        email: ['الإيميل', 'الايميل', 'البريد', 'البريدالجامعي', 'email', 'mail'],
+        role: ['الدور', 'role', 'type', 'النوع'],
+        password: ['كلمةالسر', 'كلمهالسر', 'password', 'pass'],
+        subjects: ['المواد', 'أكوادالمواد', 'اكوادالمواد', 'subjects', 'codes', 'subjectcodes'],
+      };
+      const header = (raw[0] || []).map(norm);
+      const col: Record<string, number> = {};
+      for (const [key, names] of Object.entries(aliases)) col[key] = header.findIndex(h => names.map(norm).includes(h));
+      if (col.name < 0 || col.email < 0 || col.role < 0) { say('الشيت لازم يحتوي أعمدة: الاسم، الإيميل، الدور'); return; }
+      const existing = new Set(db.users.map((u: User) => u.email.toLowerCase()));
+      const seen = new Set<string>();
+      const byCode = new Map(db.subjects.map((s: Subject) => [s.code.toUpperCase(), s]));
+      const ok: ImportRow[] = []; const bad: ImportError[] = [];
+      raw.slice(1).forEach((cells, i) => {
+        const rowNo = i + 2;
+        const get = (key: string) => col[key] >= 0 ? String(cells[col[key]] ?? '') : '';
+        if (!cells.some(c => String(c ?? '').trim())) return;
+        const name = cleanText(get('name'), LIMITS.name);
+        const email = cleanText(get('email'), LIMITS.email).toLowerCase();
+        const roleRaw = get('role').trim().toLowerCase();
+        const role = ['دكتور', 'doctor', 'استاذ', 'أستاذ'].includes(roleRaw) ? 'doctor' as const
+          : ['طالب', 'student'].includes(roleRaw) ? 'student' as const : null;
+        const passwordRaw = get('password').trim();
+        const codes = [...new Set(get('subjects').split(/[,;|،]+/).map(c => cleanText(c, LIMITS.code).toUpperCase()).filter(Boolean))];
+        const fail = (reason: string) => bad.push({ row: rowNo, email: email || '—', reason });
+        if (!name) return fail('الاسم فاضي');
+        if (!validEmail(email)) return fail('إيميل غير صالح');
+        if (existing.has(email)) return fail('الإيميل مسجل بالفعل في المنصة');
+        if (seen.has(email)) return fail('إيميل مكرر داخل الشيت');
+        seen.add(email);
+        if (!role) return fail('الدور لازم يكون دكتور أو طالب');
+        if (passwordRaw && (passwordRaw.length < 8 || passwordRaw.length > LIMITS.password)) return fail('كلمة السر لازم من 8 إلى 128 حرفًا أو تترك فاضية');
+        const unknown = codes.filter(c => !byCode.has(c));
+        if (unknown.length) return fail(`أكواد مواد غير موجودة: ${unknown.join('، ')}`);
+        ok.push({ row: rowNo, name, email, role, password: passwordRaw || generatePassword(), generated: !passwordRaw,
+          subjectCodes: codes, subjectIds: codes.map(c => byCode.get(c)!.id) });
+      });
+      setValid(ok); setErrors(bad);
+      say(`اتقرأ الشيت: ${ok.length} صف سليم و${bad.length} خطأ`);
+    } catch {
+      say('تعذر قراءة الملف — اتأكد إنه Excel أو CSV سليم');
+    } finally { setBusy(false); }
+  };
+
+  const createAll = () => {
+    if (!valid.length) return;
+    if (db.users.find((u: User) => u.id === me.id)?.role !== 'admin') { say('المسؤول فقط يقدر ينشئ حسابات'); return; }
+    const existingEmails = new Set(db.users.map((u: User) => u.email.toLowerCase()));
+    const created = valid.filter(r => !existingEmails.has(r.email));
+    setDb((d: DB) => {
+      if (d.users.find(u => u.id === me.id)?.role !== 'admin') return d;
+      const emails = new Set(d.users.map(u => u.email.toLowerCase()));
+      const subjectIds = new Set(d.subjects.map(s => s.id));
+      const users = created.filter(r => !emails.has(r.email)).map(r => ({
+        id: uid() + r.row, name: r.name, email: r.email, password: r.password, role: r.role,
+        program: r.role === 'student' ? (d.subjects.find(s => s.id === r.subjectIds[0])?.program || PROGRAMS[0]) : undefined,
+        subjectIds: r.subjectIds.filter(id => subjectIds.has(id)),
+      }));
+      return { ...d, users: [...d.users, ...users] };
+    });
+    setDone(created); setValid([]);
+    say(`اتعمل ${created.length} حساب مرة واحدة`);
+  };
+
+  const downloadReport = () => {
+    if (!done) return;
+    const rows = [['الاسم', 'الإيميل', 'الدور', 'كلمة السر', 'المواد', 'الحالة'],
+      ...done.map(r => [r.name, r.email, r.role === 'doctor' ? 'دكتور' : 'طالب', r.generated ? r.password : 'كما في الشيت', r.subjectCodes.join('، '), 'تم الإنشاء']),
+      ...errors.map(e => ['', e.email, '', '', '', `خطأ صف ${e.row}: ${e.reason}`])];
+    downloadFile('تقرير-إنشاء-حسابات-TTU.csv',
+      new Blob(['\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\n')], { type: 'text/csv;charset=utf-8' }));
+  };
+
+  return <div className="formCard">
+    <h3>إنشاء حسابات دفعة واحدة من Excel</h3>
+    <p className="muted">المسؤول فقط هو من يضيف ويسجل الحسابات؛ لا يوجد تسجيل ذاتي. ارفع شيت <b dir="ltr">.xlsx</b> أو <b dir="ltr">.csv</b> (حتى 2 ميجا و1000 صف) بأعمدة: الاسم، الإيميل، الدور (دكتور/طالب)، كلمة السر (اختيارية وتتولد تلقائيًا لو فاضية)، المواد (أكواد مفصولة بفاصلة مثل <span dir="ltr">WOOD101, FOOD101</span>).</p>
+    <div className="actions" style={{ marginTop: 0 }}>
+      <button className="btn ghost" onClick={downloadTemplate}>تنزيل قالب Excel جاهز</button>
+      <label className="btn fileBtn">{busy ? 'جاري قراءة الشيت…' : 'رفع شيت الحسابات'}
+        <input type="file" accept=".xlsx,.csv" hidden disabled={busy}
+          onChange={e => { const f = e.target.files?.[0]; if (f) parseFile(f); e.target.value = ''; }} />
+      </label>
+    </div>
+    {fileName && <p className="muted">الملف: <span dir="ltr">{fileName}</span></p>}
+    {(valid.length > 0 || errors.length > 0) && <>
+      <div className="importSummary">
+        <span className="ok">✅ {valid.length} صف سليم جاهز للإنشاء</span>
+        <span className={errors.length ? 'err' : 'ok'}>{errors.length ? `⚠️ ${errors.length} خطأ هيتخطى` : 'بدون أخطاء'}</span>
+      </div>
+      {valid.length > 0 && <div className="tableWrap"><table>
+        <thead><tr><th>صف</th><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>المواد</th><th>كلمة السر</th></tr></thead>
+        <tbody>{valid.slice(0, 50).map(r => <tr key={r.row}><td>{r.row}</td><td>{r.name}</td><td dir="ltr">{r.email}</td>
+          <td>{r.role === 'doctor' ? 'دكتور' : 'طالب'}</td><td dir="ltr">{r.subjectCodes.join(', ') || '—'}</td>
+          <td>{r.generated ? 'هتتولد تلقائيًا' : 'من الشيت'}</td></tr>)}</tbody></table></div>}
+      {valid.length > 50 && <p className="muted">المعاينة تعرض أول 50 صفًا، والإنشاء يشمل الكل.</p>}
+      {errors.length > 0 && <div className="tableWrap"><table>
+        <thead><tr><th>صف</th><th>الإيميل</th><th>سبب التخطي</th></tr></thead>
+        <tbody>{errors.slice(0, 50).map((e, i) => <tr key={i}><td>{e.row}</td><td dir="ltr">{e.email}</td><td className="err">{e.reason}</td></tr>)}</tbody></table></div>}
+      <button className="btn" disabled={!valid.length} onClick={createAll}>إنشاء {valid.length} حساب مرة واحدة</button>
+    </>}
+    {done && <div className="importDone">
+      <p className="ok">✅ اتعمل {done.length} حساب واتربطت موادهم. نزّل التقرير فيه الإيميلات وكلمات السر المتولدة لتوزيعها.</p>
+      <button className="btn ghost" onClick={downloadReport}>تنزيل تقرير الإنشاء CSV</button>
+    </div>}
+  </div>;
 }
 
 function UsersAdmin({ db, setDb, me, say, toggleEnroll }: any) {
@@ -294,6 +455,7 @@ function UsersAdmin({ db, setDb, me, say, toggleEnroll }: any) {
   };
   const remove = (id: string) => setDb((d: DB) => d.users.find(u => u.id === me.id)?.role === 'admin' && id !== me.id ? { ...d, users: d.users.filter(u => !(u.id === id && u.role !== 'admin')), attempts: d.attempts.filter(a => a.studentId !== id) } : d);
   return <>
+    <p className="muted">المسؤول فقط هو من يضيف ويسجل الحسابات يدويًا أو من تبويب «استيراد حسابات Excel»؛ لا يوجد تسجيل ذاتي للدكاترة أو الطلاب.</p>
     <form className="formCard" onSubmit={add}><h3>إضافة حساب</h3>
       <div className="formGrid">
         <label>الاسم<input maxLength={LIMITS.name} value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label>
@@ -464,6 +626,7 @@ function QuizBuilder({ subject, me, setDb, say, done }: any) {
 }
 
 function DoctorQuizzes({ db, setDb, me, subject, say }: any) {
+  const [selectedAttempt, setSelectedAttempt] = useState<string | null>(null);
   const actor = db.users.find((u: User) => u.id === me.id);
   const allowed = actor?.role === 'doctor' && actor.subjectIds.includes(subject.id);
   const quizzes = allowed ? db.quizzes.filter((q: Quiz) => q.subjectId === subject.id) : [];
@@ -485,12 +648,33 @@ function DoctorQuizzes({ db, setDb, me, subject, say }: any) {
     const avg = attempts.length ? (attempts.reduce((x: number, a: Attempt) => x + a.score, 0) / attempts.length).toFixed(1) : '—';
     return <article className="card" key={quiz.id} style={{ marginBottom: 20 }}>
       <h3>{quiz.title}</h3>
-      <p className="muted">{quiz.questions.length} سؤال · المجموع {quiz.questions.reduce((a, q) => a + q.points, 0)} درجة{quiz.due ? ` · آخر موعد ${quiz.due}` : ''} · حلّه {attempts.length} طالب · المتوسط {avg}</p>
+      <p className="muted">{quiz.questions.length} سؤال · المجموع {quiz.questions.reduce((a, q) => a + q.points, 0)} درجة{quiz.due ? ` · آخر موعد ${quiz.due}` : ''} · حلّه {attempts.length} طالب · المتوسط {avg}{attempts.length ? ' · دوس على اسم الطالب لعرض إجاباته' : ''}</p>
       {attempts.length
-        ? <div className="tableWrap"><table><thead><tr><th>الطالب</th><th>الدرجة</th><th>النسبة</th><th>التاريخ</th></tr></thead>
+        ? <><div className="tableWrap"><table><thead><tr><th>الطالب</th><th>الدرجة</th><th>النسبة</th><th>التاريخ</th></tr></thead>
           <tbody>{attempts.map((a: Attempt) => <tr key={a.id}>
-            <td>{db.users.find((u: User) => u.id === a.studentId)?.name || 'طالب'}</td>
+            <td><button className="studentLink" title="عرض إجابات الطالب"
+              onClick={() => setSelectedAttempt(selectedAttempt === a.id ? null : a.id)}>
+              {db.users.find((u: User) => u.id === a.studentId)?.name || 'طالب'} 👁</button></td>
             <td><b>{a.score}</b> / {a.total}</td><td>{Math.round(a.score / a.total * 100)}%</td><td>{a.at}</td></tr>)}</tbody></table></div>
+      {attempts.filter((a: Attempt) => a.id === selectedAttempt).map((a: Attempt) => {
+        const student = db.users.find((u: User) => u.id === a.studentId);
+        return <div className="answersBox" key={a.id}>
+          <div className="answersHead">
+            <h4>إجابات {student?.name || 'الطالب'} — {quiz.title}</h4>
+            <span className="tag">الإجمالي: {a.score} / {a.total} ({Math.round(a.score / a.total * 100)}%)</span>
+            <button className="mini" onClick={() => setSelectedAttempt(null)}>إغلاق</button>
+          </div>
+          {quiz.questions.map((q: Question, i: number) => {
+            const picked = a.answers[i];
+            const right = picked === q.correct;
+            return <div className={`answerRow ${right ? 'right' : 'wrong'}`} key={i}>
+              <p><b>سؤال {i + 1}:</b> {q.text} <span className="tag">{right ? q.points : 0} / {q.points} درجة</span></p>
+              <p>{right ? '✅' : '❌'} إجابة الطالب: <b>{q.options[picked] ?? 'بدون إجابة'}</b></p>
+              {!right && <p className="ok">الإجابة الصحيحة: <b>{q.options[q.correct]}</b></p>}
+            </div>;
+          })}
+        </div>;
+      })}</>
         : <p className="muted">لسه محدش حل الكويز.</p>}
       <div className="actions">
         <button className="btn small ghost" onClick={() => exportCsv(quiz)}>تصدير الدرجات CSV</button>
