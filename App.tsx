@@ -14,12 +14,39 @@ const PROGRAMS = ['تكنولوجيا الصناعات الخشبية', 'تكن�
 const LEVELS = ['المستوى الأول', 'المستوى الثاني', 'المستوى الثالث', 'المستوى الرابع'];
 const uid = () => Math.random().toString(36).slice(2, 9);
 
-export function detectVideo(url: string): { kind: Lecture['kind']; embed: string } {
-  const yt = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([\w-]{6,})/);
-  if (yt) return { kind: 'youtube', embed: `https://www.youtube.com/embed/${yt[1]}` };
-  const dr = url.match(/drive\.google\.com\/(?:file\/d\/([\w-]+)|open\?id=([\w-]+))/);
-  if (dr) return { kind: 'drive', embed: `https://drive.google.com/file/d/${dr[1] || dr[2]}/preview` };
-  return { kind: 'link', embed: url };
+const LIMITS = { name: 100, email: 254, password: 128, title: 160, desc: 600, url: 2048, code: 24, question: 500, option: 200, questions: 50 };
+const cleanText = (value: unknown, max: number) => typeof value === 'string' ? value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, max) : '';
+const validEmail = (value: string) => value.length <= LIMITS.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+const csvCell = (value: unknown) => {
+  let text = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`; // prevent spreadsheet formula injection
+  return `"${text.replace(/"/g, '""')}"`;
+};
+
+export function detectVideo(rawUrl: string): { kind: Lecture['kind']; embed: string; canonical: string } {
+  const invalid = { kind: 'link' as const, embed: '', canonical: '' };
+  if (!rawUrl || rawUrl.length > LIMITS.url) return invalid;
+  let url: URL;
+  try { url = new URL(rawUrl.trim()); } catch { return invalid; }
+  // Only HTTPS links on the exact official hosts are accepted. This rejects
+  // javascript:, data:, look-alike hosts, embedded credentials and odd ports.
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return invalid;
+  const host = url.hostname.toLowerCase();
+  if (['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(host)) {
+    const parts = url.pathname.split('/').filter(Boolean);
+    const id = url.pathname === '/watch' ? url.searchParams.get('v') : (parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live') ? parts[1] : null;
+    if (id && /^[A-Za-z0-9_-]{6,20}$/.test(id)) return { kind: 'youtube', embed: `https://www.youtube-nocookie.com/embed/${id}`, canonical: `https://www.youtube.com/watch?v=${id}` };
+  }
+  if (host === 'youtu.be') {
+    const id = url.pathname.split('/').filter(Boolean)[0];
+    if (id && /^[A-Za-z0-9_-]{6,20}$/.test(id)) return { kind: 'youtube', embed: `https://www.youtube-nocookie.com/embed/${id}`, canonical: `https://www.youtube.com/watch?v=${id}` };
+  }
+  if (host === 'drive.google.com') {
+    const parts = url.pathname.split('/').filter(Boolean);
+    const id = parts[0] === 'file' && parts[1] === 'd' ? parts[2] : url.pathname === '/open' ? url.searchParams.get('id') : null;
+    if (id && /^[A-Za-z0-9_-]{10,128}$/.test(id)) return { kind: 'drive', embed: `https://drive.google.com/file/d/${id}/preview`, canonical: `https://drive.google.com/file/d/${id}/view` };
+  }
+  return invalid;
 }
 
 const seed: DB = {
@@ -61,7 +88,54 @@ const seed: DB = {
 };
 
 const KEY = 'ttu-portal-v2';
-function load(): DB { try { const raw = localStorage.getItem(KEY); if (raw) return JSON.parse(raw); } catch {} return seed; }
+function sanitizeDb(input: any): DB {
+  if (!input || typeof input !== 'object') return seed;
+  const subjects: Subject[] = Array.isArray(input.subjects) ? input.subjects.slice(0, 500).flatMap((x: any) => {
+    const id = cleanText(x?.id, 64), name = cleanText(x?.name, LIMITS.title), code = cleanText(x?.code, LIMITS.code);
+    return id && name && code && PROGRAMS.includes(x?.program) && LEVELS.includes(x?.level) ? [{ id, name, code, program: x.program, level: x.level }] : [];
+  }) : seed.subjects;
+  const subjectIds = new Set(subjects.map(x => x.id));
+  const users: User[] = Array.isArray(input.users) ? input.users.slice(0, 2000).flatMap((x: any) => {
+    const id = cleanText(x?.id, 64), name = cleanText(x?.name, LIMITS.name), email = cleanText(x?.email, LIMITS.email).toLowerCase();
+    const password = typeof x?.password === 'string' ? x.password.slice(0, LIMITS.password) : '';
+    if (!id || !name || !validEmail(email) || !password || !['admin', 'doctor', 'student'].includes(x?.role)) return [];
+    return [{ id, name, email, password, role: x.role, program: PROGRAMS.includes(x?.program) ? x.program : undefined,
+      subjectIds: Array.isArray(x.subjectIds) ? [...new Set(x.subjectIds.filter((id: unknown) => typeof id === 'string' && subjectIds.has(id)))] as string[] : [] }];
+  }) : seed.users;
+  const userIds = new Set(users.map(x => x.id));
+  const lectures: Lecture[] = Array.isArray(input.lectures) ? input.lectures.slice(0, 2000).flatMap((x: any) => {
+    const video = detectVideo(typeof x?.url === 'string' ? x.url : '');
+    const id = cleanText(x?.id, 64), title = cleanText(x?.title, LIMITS.title);
+    return id && title && subjectIds.has(x?.subjectId) && cleanText(x?.doctorId, 64) && video.kind !== 'link'
+      ? [{ id, subjectId: x.subjectId, doctorId: cleanText(x.doctorId, 64), title, url: video.canonical, kind: video.kind, date: cleanText(x?.date, 10), desc: cleanText(x?.desc, LIMITS.desc) }] : [];
+  }) : seed.lectures;
+  const quizzes: Quiz[] = Array.isArray(input.quizzes) ? input.quizzes.slice(0, 1000).flatMap((x: any) => {
+    const id = cleanText(x?.id, 64), title = cleanText(x?.title, LIMITS.title);
+    if (!id || !title || !subjectIds.has(x?.subjectId) || !cleanText(x?.doctorId, 64) || !Array.isArray(x.questions) || !x.questions.length || x.questions.length > LIMITS.questions) return [];
+    const questions: Question[] = [];
+    for (const q of x.questions) {
+      const text = cleanText(q?.text, LIMITS.question);
+      const options = Array.isArray(q?.options) ? q.options.slice(0, 4).map((o: unknown) => cleanText(o, LIMITS.option)) : [];
+      const points = Number(q?.points), correct = Number(q?.correct);
+      if (!text || options.length !== 4 || options.some((o: string) => !o) || !Number.isInteger(correct) || correct < 0 || correct > 3 || !Number.isFinite(points) || points < 1 || points > 100) return [];
+      questions.push({ text, options, correct, points });
+    }
+    return [{ id, subjectId: x.subjectId, doctorId: cleanText(x.doctorId, 64), title, due: /^\d{4}-\d{2}-\d{2}$/.test(x?.due || '') ? x.due : '', questions }];
+  }) : seed.quizzes;
+  const quizById = new Map(quizzes.map(q => [q.id, q]));
+  const seenAttempts = new Set<string>();
+  const attempts: Attempt[] = Array.isArray(input.attempts) ? input.attempts.slice(0, 10000).flatMap((x: any) => {
+    const quiz = quizById.get(x?.quizId); const key = `${x?.quizId}:${x?.studentId}`;
+    if (!quiz || !userIds.has(x?.studentId) || seenAttempts.has(key) || !Array.isArray(x.answers) || x.answers.length !== quiz.questions.length) return [];
+    if (x.answers.some((a: unknown) => !Number.isInteger(a) || (a as number) < 0 || (a as number) > 3)) return [];
+    seenAttempts.add(key);
+    const total = quiz.questions.reduce((a, q) => a + q.points, 0);
+    const score = quiz.questions.reduce((a, q, i) => a + (x.answers[i] === q.correct ? q.points : 0), 0);
+    return [{ id: cleanText(x?.id, 64) || uid(), quizId: quiz.id, studentId: x.studentId, answers: x.answers, score, total, at: cleanText(x?.at, 10) }];
+  }) : seed.attempts;
+  return { users: users.length ? users : seed.users, subjects, lectures, quizzes, attempts };
+}
+function load(): DB { try { const raw = localStorage.getItem(KEY); if (raw) return sanitizeDb(JSON.parse(raw)); } catch {} return seed; }
 
 const faculties = [
   { name: 'كلية تكنولوجيا الصناعة والطاقة', en: 'Faculty of Industry & Energy Technology', programs: [PROGRAMS[0], PROGRAMS[1]], desc: 'برامج تطبيقية تربط الدراسة بالورش والمعامل وخطوط الإنتاج.' },
@@ -95,7 +169,7 @@ export default function App() {
     {view === 'home' && <Home goLogin={() => setView(me ? 'dash' : 'login')} />}
     {view === 'login' && <Login db={db} onLogin={login} />}
     {view === 'dash' && me && (me.role === 'admin'
-      ? <Admin db={db} setDb={setDb} say={say} />
+      ? <Admin db={db} setDb={setDb} me={me} say={say} />
       : me.role === 'doctor'
         ? <Doctor db={db} setDb={setDb} me={me} say={say} />
         : <Student db={db} setDb={setDb} me={me} say={say} />)}
@@ -145,24 +219,20 @@ function Login({ db, onLogin }: { db: DB; onLogin: (u: User) => void }) {
   const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    const u = db.users.find(x => x.email.trim().toLowerCase() === email.trim().toLowerCase() && x.password === password);
+    const normalized = email.trim().toLowerCase();
+    const u = validEmail(normalized) && password.length <= LIMITS.password
+      ? db.users.find(x => x.email.trim().toLowerCase() === normalized && x.password === password) : undefined;
     if (!u) { setErr('بيانات الدخول غير صحيحة'); return; }
-    onLogin(u);
+    setErr(''); onLogin(u);
   };
-  const demo: [string, string, string][] = [
-    ['مسؤول', 'admin@ttu.edu.eg', 'admin123'], ['دكتور أحمد', 'dr.ahmed@ttu.edu.eg', 'doctor123'],
-    ['دكتورة سارة', 'dr.sara@ttu.edu.eg', 'doctor123'], ['طالب', 'student@ttu.edu.eg', 'student123']];
   return <main className="wrap loginWrap">
-    <form className="loginCard" onSubmit={submit}>
+    <form className="loginCard" onSubmit={submit} noValidate>
       <img src="/ttu-emblem.png" alt="" className="loginLogo" />
       <h2>دخول بوابة التعلم</h2><p className="muted">للمسؤول والدكاترة والطلاب</p>
-      <label>البريد الجامعي<input dir="ltr" value={email} onChange={e => setEmail(e.target.value)} required /></label>
-      <label>كلمة السر<input dir="ltr" type="password" value={password} onChange={e => setPassword(e.target.value)} required /></label>
-      {err && <p className="err">{err}</p>}
+      <label>البريد الجامعي<input dir="ltr" type="email" autoComplete="username" maxLength={LIMITS.email} value={email} onChange={e => setEmail(e.target.value)} required /></label>
+      <label>كلمة السر<input dir="ltr" type="password" autoComplete="current-password" maxLength={LIMITS.password} value={password} onChange={e => setPassword(e.target.value)} required /></label>
+      {err && <p className="err" role="alert">{err}</p>}
       <button className="btn full">دخول</button>
-      <div className="demoBox"><b>حسابات تجريبية — اضغط للدخول:</b>
-        {demo.map(([label, em, pw]) => <button type="button" key={em} onClick={() => { const u = db.users.find(x => x.email === em); if (u) onLogin(u); }}>{label} · <span dir="ltr">{em}</span></button>)}
-      </div>
     </form>
   </main>;
 }
@@ -173,14 +243,15 @@ function Tabs({ tabs, tab, setTab }: { tabs: [string, string][]; tab: string; se
 function Stat({ n, l }: { n: React.ReactNode; l: string }) { return <div className="statBox"><b>{n}</b><span>{l}</span></div>; }
 
 /* ---------------- Admin ---------------- */
-function Admin({ db, setDb, say }: { db: DB; setDb: any; say: (m: string) => void }) {
+function Admin({ db, setDb, me, say }: { db: DB; setDb: any; me: User; say: (m: string) => void }) {
   const [tab, setTab] = useState('overview');
   const doctors = db.users.filter(u => u.role === 'doctor');
   const students = db.users.filter(u => u.role === 'student');
-  const toggleAssign = (doctorId: string, subjectId: string) => setDb((d: DB) => ({
-    ...d, users: d.users.map(u => u.id === doctorId
-      ? { ...u, subjectIds: u.subjectIds.includes(subjectId) ? u.subjectIds.filter(s => s !== subjectId) : [...u.subjectIds, subjectId] } : u),
-  }));
+  const toggleAssign = (doctorId: string, subjectId: string) => setDb((d: DB) => {
+    if (d.users.find(u => u.id === me.id)?.role !== 'admin' || !d.subjects.some(s => s.id === subjectId)) return d;
+    return { ...d, users: d.users.map(u => u.id === doctorId && u.role !== 'admin'
+      ? { ...u, subjectIds: u.subjectIds.includes(subjectId) ? u.subjectIds.filter(s => s !== subjectId) : [...u.subjectIds, subjectId] } : u) };
+  });
   const toggleEnroll = (studentId: string, subjectId: string) => toggleAssign(studentId, subjectId);
 
   return <main className="wrap dash">
@@ -205,26 +276,29 @@ function Admin({ db, setDb, say }: { db: DB; setDb: any; say: (m: string) => voi
           {s.name} <small>({s.program})</small></label>)}</div>
       </article>)}
     </>}
-    {tab === 'users' && <UsersAdmin db={db} setDb={setDb} say={say} toggleEnroll={toggleEnroll} />}
-    {tab === 'subjects' && <SubjectsAdmin db={db} setDb={setDb} say={say} />}
+    {tab === 'users' && <UsersAdmin db={db} setDb={setDb} me={me} say={say} toggleEnroll={toggleEnroll} />}
+    {tab === 'subjects' && <SubjectsAdmin db={db} setDb={setDb} me={me} say={say} />}
   </main>;
 }
 
-function UsersAdmin({ db, setDb, say, toggleEnroll }: any) {
-  const [form, setForm] = useState({ name: '', email: '', password: '123456', role: 'doctor' as Role, program: PROGRAMS[0] });
+function UsersAdmin({ db, setDb, me, say, toggleEnroll }: any) {
+  const [form, setForm] = useState({ name: '', email: '', password: '', role: 'doctor' as Role, program: PROGRAMS[0] });
   const add = (e: React.FormEvent) => {
     e.preventDefault();
-    if (db.users.some((u: User) => u.email === form.email.trim().toLowerCase())) { say('البريد مستخدم بالفعل'); return; }
-    setDb((d: DB) => ({ ...d, users: [...d.users, { id: uid(), name: form.name, email: form.email.trim().toLowerCase(), password: form.password, role: form.role, program: form.role === 'student' ? form.program : undefined, subjectIds: [] }] }));
-    setForm({ ...form, name: '', email: '' }); say('اتضاف الحساب');
+    const name = cleanText(form.name, LIMITS.name), email = form.email.trim().toLowerCase();
+    if (!name || !validEmail(email) || form.password.length < 8 || form.password.length > LIMITS.password || !['doctor', 'student'].includes(form.role)) { say('راجع الاسم والبريد وكلمة سر لا تقل عن 8 أحرف'); return; }
+    if (db.users.some((u: User) => u.email === email)) { say('البريد مستخدم بالفعل'); return; }
+    setDb((d: DB) => d.users.find(u => u.id === me.id)?.role === 'admin' && !d.users.some(u => u.email === email)
+      ? { ...d, users: [...d.users, { id: uid(), name, email, password: form.password, role: form.role, program: form.role === 'student' ? form.program : undefined, subjectIds: [] }] } : d);
+    setForm({ ...form, name: '', email: '', password: '' }); say('اتضاف الحساب');
   };
-  const remove = (id: string) => setDb((d: DB) => ({ ...d, users: d.users.filter(u => u.id !== id) }));
+  const remove = (id: string) => setDb((d: DB) => d.users.find(u => u.id === me.id)?.role === 'admin' && id !== me.id ? { ...d, users: d.users.filter(u => !(u.id === id && u.role !== 'admin')), attempts: d.attempts.filter(a => a.studentId !== id) } : d);
   return <>
     <form className="formCard" onSubmit={add}><h3>إضافة حساب</h3>
       <div className="formGrid">
-        <label>الاسم<input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label>
-        <label>البريد<input dir="ltr" value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} required /></label>
-        <label>كلمة السر<input dir="ltr" value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} required /></label>
+        <label>الاسم<input maxLength={LIMITS.name} value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label>
+        <label>البريد<input dir="ltr" type="email" autoComplete="off" maxLength={LIMITS.email} value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} required /></label>
+        <label>كلمة السر<input dir="ltr" type="password" autoComplete="new-password" minLength={8} maxLength={LIMITS.password} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} required /></label>
         <label>الدور<select value={form.role} onChange={e => setForm({ ...form, role: e.target.value as Role })}>
           <option value="doctor">دكتور</option><option value="student">طالب</option></select></label>
         {form.role === 'student' && <label>البرنامج<select value={form.program} onChange={e => setForm({ ...form, program: e.target.value })}>{PROGRAMS.map(p => <option key={p}>{p}</option>)}</select></label>}
@@ -246,23 +320,29 @@ function UsersAdmin({ db, setDb, say, toggleEnroll }: any) {
   </>;
 }
 
-function SubjectsAdmin({ db, setDb, say }: any) {
+function SubjectsAdmin({ db, setDb, me, say }: any) {
   const [form, setForm] = useState({ code: '', name: '', program: PROGRAMS[0], level: LEVELS[0] });
   const add = (e: React.FormEvent) => {
     e.preventDefault();
-    setDb((d: DB) => ({ ...d, subjects: [...d.subjects, { id: uid(), ...form }] }));
+    const name = cleanText(form.name, LIMITS.title), code = cleanText(form.code, LIMITS.code).toUpperCase();
+    if (!name || !/^[A-Z0-9_-]+$/.test(code) || db.subjects.some((s: Subject) => s.code === code)) { say('راجع اسم المادة وكودها؛ الكود حروف وأرقام وغير مكرر'); return; }
+    setDb((d: DB) => d.users.find(u => u.id === me.id)?.role === 'admin' && !d.subjects.some(s => s.code === code)
+      ? { ...d, subjects: [...d.subjects, { id: uid(), name, code, program: form.program, level: form.level }] } : d);
     setForm({ ...form, code: '', name: '' }); say('اتضافت المادة — امنحها لدكتور من تبويب الصلاحيات');
   };
-  const remove = (id: string) => setDb((d: DB) => ({
-    ...d, subjects: d.subjects.filter(s => s.id !== id),
-    users: d.users.map(u => ({ ...u, subjectIds: u.subjectIds.filter(s => s !== id) })),
-    lectures: d.lectures.filter(l => l.subjectId !== id), quizzes: d.quizzes.filter(q => q.subjectId !== id),
-  }));
+  const remove = (id: string) => setDb((d: DB) => {
+    if (d.users.find(u => u.id === me.id)?.role !== 'admin') return d;
+    const removedQuizIds = new Set(d.quizzes.filter(q => q.subjectId === id).map(q => q.id));
+    return { ...d, subjects: d.subjects.filter(s => s.id !== id),
+      users: d.users.map(u => ({ ...u, subjectIds: u.subjectIds.filter(s => s !== id) })),
+      lectures: d.lectures.filter(l => l.subjectId !== id), quizzes: d.quizzes.filter(q => q.subjectId !== id),
+      attempts: d.attempts.filter(a => !removedQuizIds.has(a.quizId)) };
+  });
   return <>
     <form className="formCard" onSubmit={add}><h3>إضافة مادة</h3>
       <div className="formGrid">
-        <label>اسم المادة<input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label>
-        <label>الكود<input dir="ltr" value={form.code} onChange={e => setForm({ ...form, code: e.target.value })} required /></label>
+        <label>اسم المادة<input maxLength={LIMITS.title} value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label>
+        <label>الكود<input dir="ltr" maxLength={LIMITS.code} value={form.code} onChange={e => setForm({ ...form, code: e.target.value })} required /></label>
         <label>البرنامج<select value={form.program} onChange={e => setForm({ ...form, program: e.target.value })}>{PROGRAMS.map(p => <option key={p}>{p}</option>)}</select></label>
         <label>المستوى<select value={form.level} onChange={e => setForm({ ...form, level: e.target.value })}>{LEVELS.map(p => <option key={p}>{p}</option>)}</select></label>
       </div><button className="btn">إضافة المادة</button></form>
@@ -294,25 +374,28 @@ function Doctor({ db, setDb, me, say }: { db: DB; setDb: any; me: User; say: (m:
             {mySubjects.map(s => <option key={s.id} value={s.id}>{s.name} ({s.code})</option>)}
           </select></label>
         <Tabs tab={tab} setTab={setTab} tabs={[['subjects', 'محاضرات المادة'], ['addLecture', 'إضافة محاضرة'], ['quizzes', 'الكويزات والدرجات'], ['newQuiz', 'كويز جديد']]} />
-        {subject && tab === 'subjects' && <LectureList db={db} subjectId={subject.id} canDelete setDb={setDb} say={say} />}
+        {subject && tab === 'subjects' && <LectureList db={db} me={me} subjectId={subject.id} canDelete setDb={setDb} say={say} />}
         {subject && tab === 'addLecture' && <AddLecture subject={subject} me={me} setDb={setDb} say={say} done={() => setTab('subjects')} />}
-        {subject && tab === 'quizzes' && <DoctorQuizzes db={db} setDb={setDb} subject={subject} say={say} />}
+        {subject && tab === 'quizzes' && <DoctorQuizzes db={db} setDb={setDb} me={me} subject={subject} say={say} />}
         {subject && tab === 'newQuiz' && <QuizBuilder subject={subject} me={me} setDb={setDb} say={say} done={() => setTab('quizzes')} />}
       </>}
   </main>;
 }
 
-function LectureList({ db, subjectId, canDelete, setDb, say }: any) {
-  const lectures = db.lectures.filter((l: Lecture) => l.subjectId === subjectId);
+function LectureList({ db, me, subjectId, canDelete, setDb, say }: any) {
+  const currentUser = db.users.find((u: User) => u.id === me?.id);
+  const allowed = currentUser?.role === 'admin' || currentUser?.subjectIds.includes(subjectId);
+  const lectures = allowed ? db.lectures.filter((l: Lecture) => l.subjectId === subjectId && detectVideo(l.url).kind !== 'link') : [];
   const [playing, setPlaying] = useState<string | null>(null);
+  if (!allowed) return <p className="empty">ليست لديك صلاحية الوصول إلى هذه المادة.</p>;
   if (!lectures.length) return <p className="empty">لا توجد محاضرات بعد في هذه المادة.</p>;
   return <div className="grid2">{lectures.map((l: Lecture) => <article className="item" key={l.id}>
     <span className="tag">{l.kind === 'youtube' ? '▶ YouTube' : l.kind === 'drive' ? '📁 Google Drive' : '🔗 رابط'}</span>
     <h3>{l.title}</h3><p className="muted">{l.desc}</p><p className="muted">{l.date}</p>
     {playing === l.id
-      ? <div className="player"><iframe src={detectVideo(l.url).embed} title={l.title} allow="accelerometer; autoplay; encrypted-media; picture-in-picture" allowFullScreen /></div>
+      ? <div className="player"><iframe src={detectVideo(l.url).embed} title={l.title} loading="lazy" referrerPolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" allow="accelerometer; autoplay; encrypted-media; picture-in-picture" allowFullScreen /></div>
       : <button className="btn small" onClick={() => setPlaying(l.id)}>تشغيل المحاضرة</button>}
-    {canDelete && <button className="mini danger" style={{ marginInlineStart: 8 }} onClick={() => { setDb((d: DB) => ({ ...d, lectures: d.lectures.filter(x => x.id !== l.id) })); say('اتحذفت المحاضرة'); }}>حذف</button>}
+    {canDelete && <button className="mini danger" style={{ marginInlineStart: 8 }} onClick={() => { setDb((d: DB) => { const actor = d.users.find(u => u.id === me.id); return actor?.role === 'doctor' && actor.subjectIds.includes(l.subjectId) ? { ...d, lectures: d.lectures.filter(x => x.id !== l.id) } : d; }); say('اتحذفت المحاضرة'); }}>حذف</button>}
   </article>)}</div>;
 }
 
@@ -321,22 +404,25 @@ function AddLecture({ subject, me, setDb, say, done }: any) {
   const detected = url ? detectVideo(url) : null;
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    const { kind } = detectVideo(url);
-    if (kind === 'link') { say('اللينك مش يوتيوب ولا درايف — راجعه'); return; }
-    setDb((d: DB) => ({ ...d, lectures: [{ id: uid(), subjectId: subject.id, doctorId: me.id, title, url, kind, desc, date: new Date().toISOString().slice(0, 10) }, ...d.lectures] }));
+    const video = detectVideo(url);
+    const cleanTitle = cleanText(title, LIMITS.title), cleanDesc = cleanText(desc, LIMITS.desc);
+    if (!cleanTitle || video.kind === 'link') { say('راجع العنوان؛ اللينك لازم يكون YouTube أو Google Drive رسميًا بـHTTPS'); return; }
+    setDb((d: DB) => { const actor = d.users.find(u => u.id === me.id);
+      return actor?.role === 'doctor' && actor.subjectIds.includes(subject.id)
+        ? { ...d, lectures: [{ id: uid(), subjectId: subject.id, doctorId: me.id, title: cleanTitle, url: video.canonical, kind: video.kind, desc: cleanDesc, date: new Date().toISOString().slice(0, 10) }, ...d.lectures] } : d; });
     say('اتضافت المحاضرة وظهرت للطلاب'); done();
   };
   return <form className="formCard" onSubmit={submit}><h3>محاضرة جديدة — {subject.name}</h3>
     <div className="formGrid">
-      <label>عنوان المحاضرة<input value={title} onChange={e => setTitle(e.target.value)} required placeholder="المحاضرة الثالثة: …" /></label>
-      <label>لينك الفيديو (YouTube أو Google Drive)<input dir="ltr" value={url} onChange={e => setUrl(e.target.value)} required placeholder="https://www.youtube.com/watch?v=… أو https://drive.google.com/file/d/…" /></label>
-      <label>وصف مختصر<input value={desc} onChange={e => setDesc(e.target.value)} /></label>
+      <label>عنوان المحاضرة<input maxLength={LIMITS.title} value={title} onChange={e => setTitle(e.target.value)} required placeholder="المحاضرة الثالثة: …" /></label>
+      <label>لينك الفيديو (YouTube أو Google Drive)<input dir="ltr" type="url" maxLength={LIMITS.url} value={url} onChange={e => setUrl(e.target.value)} required placeholder="https://www.youtube.com/watch?v=… أو https://drive.google.com/file/d/…" /></label>
+      <label>وصف مختصر<input maxLength={LIMITS.desc} value={desc} onChange={e => setDesc(e.target.value)} /></label>
     </div>
     {detected && <p className={detected.kind === 'link' ? 'err' : 'ok'}>
       {detected.kind === 'youtube' ? '✅ اتعرف عليه: فيديو YouTube — هيتعرض في مشغل داخل الموقع'
         : detected.kind === 'drive' ? '✅ اتعرف عليه: فيديو Google Drive — هيتعرض في مشغل داخل الموقع (اتأكد إن مشاركة الملف مفتوحة)'
         : '⚠️ اللينك ده مش يوتيوب ولا درايف'}</p>}
-    {detected && detected.kind !== 'link' && <div className="player"><iframe src={detected.embed} title="معاينة" allowFullScreen /></div>}
+    {detected && detected.kind !== 'link' && <div className="player"><iframe src={detected.embed} title="معاينة" loading="lazy" referrerPolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" allowFullScreen /></div>}
     <button className="btn">نشر المحاضرة للطلاب</button></form>;
 }
 
@@ -347,45 +433,52 @@ function QuizBuilder({ subject, me, setDb, say, done }: any) {
   const total = questions.reduce((a, q) => a + (Number(q.points) || 0), 0);
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (questions.some(q => !q.text.trim() || q.options.some(o => !o.trim()))) { say('كمّل كل الأسئلة والاختيارات'); return; }
-    setDb((d: DB) => ({ ...d, quizzes: [{ id: uid(), subjectId: subject.id, doctorId: me.id, title, due, questions }, ...d.quizzes] }));
+    const cleanTitle = cleanText(title, LIMITS.title);
+    const cleanQuestions = questions.map(q => ({ text: cleanText(q.text, LIMITS.question), options: q.options.map(o => cleanText(o, LIMITS.option)), correct: q.correct, points: Number(q.points) }));
+    if (!cleanTitle || !cleanQuestions.length || cleanQuestions.length > LIMITS.questions || cleanQuestions.some(q => !q.text || q.options.length !== 4 || q.options.some(o => !o) || !Number.isInteger(q.correct) || q.correct < 0 || q.correct > 3 || !Number.isFinite(q.points) || q.points < 1 || q.points > 100)) { say('كمّل الأسئلة والاختيارات ودرجة كل سؤال من 1 إلى 100'); return; }
+    setDb((d: DB) => { const actor = d.users.find(u => u.id === me.id);
+      return actor?.role === 'doctor' && actor.subjectIds.includes(subject.id)
+        ? { ...d, quizzes: [{ id: uid(), subjectId: subject.id, doctorId: me.id, title: cleanTitle, due: /^\d{4}-\d{2}-\d{2}$/.test(due) ? due : '', questions: cleanQuestions }, ...d.quizzes] } : d; });
     say('اتنشر الكويز للطلاب'); done();
   };
   return <form className="formCard" onSubmit={submit}><h3>كويز جديد — {subject.name}</h3>
     <div className="formGrid">
-      <label>عنوان الكويز<input value={title} onChange={e => setTitle(e.target.value)} required /></label>
+      <label>عنوان الكويز<input maxLength={LIMITS.title} value={title} onChange={e => setTitle(e.target.value)} required /></label>
       <label>آخر موعد<input type="date" value={due} onChange={e => setDue(e.target.value)} /></label>
     </div>
     {questions.map((q, i) => <fieldset className="qBox" key={i}><legend>سؤال {i + 1}</legend>
-      <label>نص السؤال<input value={q.text} onChange={e => setQ(i, { text: e.target.value })} required /></label>
+      <label>نص السؤال<input maxLength={LIMITS.question} value={q.text} onChange={e => setQ(i, { text: e.target.value })} required /></label>
       <div className="formGrid">{q.options.map((o, j) => <label key={j}>اختيار {j + 1}
-        <input value={o} onChange={e => setQ(i, { options: q.options.map((x, k) => k === j ? e.target.value : x) })} required /></label>)}</div>
+        <input maxLength={LIMITS.option} value={o} onChange={e => setQ(i, { options: q.options.map((x, k) => k === j ? e.target.value : x) })} required /></label>)}</div>
       <div className="formGrid">
         <label>الإجابة الصحيحة<select value={q.correct} onChange={e => setQ(i, { correct: Number(e.target.value) })}>
           {q.options.map((_, j) => <option key={j} value={j}>اختيار {j + 1}</option>)}</select></label>
-        <label>درجة السؤال<input type="number" min={1} value={q.points} onChange={e => setQ(i, { points: Number(e.target.value) })} /></label>
+        <label>درجة السؤال<input type="number" min={1} max={100} value={q.points} onChange={e => setQ(i, { points: Number(e.target.value) })} /></label>
       </div>
       {questions.length > 1 && <button type="button" className="mini danger" onClick={() => setQuestions(qs => qs.filter((_, j) => j !== i))}>حذف السؤال</button>}
     </fieldset>)}
     <div className="actions">
-      <button type="button" className="btn ghost" onClick={() => setQuestions(qs => [...qs, { text: '', options: ['', '', '', ''], correct: 0, points: 1 }])}>+ سؤال</button>
+      <button type="button" className="btn ghost" disabled={questions.length >= LIMITS.questions} onClick={() => setQuestions(qs => qs.length >= LIMITS.questions ? qs : [...qs, { text: '', options: ['', '', '', ''], correct: 0, points: 1 }])}>+ سؤال</button>
       <button className="btn">نشر الكويز (المجموع {total} درجة)</button>
     </div></form>;
 }
 
-function DoctorQuizzes({ db, setDb, subject, say }: any) {
-  const quizzes = db.quizzes.filter((q: Quiz) => q.subjectId === subject.id);
+function DoctorQuizzes({ db, setDb, me, subject, say }: any) {
+  const actor = db.users.find((u: User) => u.id === me.id);
+  const allowed = actor?.role === 'doctor' && actor.subjectIds.includes(subject.id);
+  const quizzes = allowed ? db.quizzes.filter((q: Quiz) => q.subjectId === subject.id) : [];
   const exportCsv = (quiz: Quiz) => {
     const rows = [['الطالب', 'البريد', 'الدرجة', 'من', 'التاريخ'],
       ...db.attempts.filter((a: Attempt) => a.quizId === quiz.id).map((a: Attempt) => {
         const st = db.users.find((u: User) => u.id === a.studentId);
         return [st?.name || '', st?.email || '', String(a.score), String(a.total), a.at];
       })];
-    const csv = '﻿' + rows.map(r => r.map(c => `"${c}"`).join(',')).join('\n');
+    const csv = '\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\n');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
-    a.download = `${quiz.title}-درجات.csv`; a.click(); URL.revokeObjectURL(a.href);
+    a.download = `${quiz.title.replace(/[^\p{L}\p{N} _-]/gu, '').slice(0, 80) || 'quiz'}-درجات.csv`; a.click(); URL.revokeObjectURL(a.href);
   };
+  if (!allowed) return <p className="empty">ليست لديك صلاحية الوصول إلى درجات هذه المادة.</p>;
   if (!quizzes.length) return <p className="empty">لا توجد كويزات بعد — اعمل أول كويز من تبويب «كويز جديد».</p>;
   return <>{quizzes.map((quiz: Quiz) => {
     const attempts = db.attempts.filter((a: Attempt) => a.quizId === quiz.id);
@@ -401,7 +494,7 @@ function DoctorQuizzes({ db, setDb, subject, say }: any) {
         : <p className="muted">لسه محدش حل الكويز.</p>}
       <div className="actions">
         <button className="btn small ghost" onClick={() => exportCsv(quiz)}>تصدير الدرجات CSV</button>
-        <button className="mini danger" onClick={() => { setDb((d: DB) => ({ ...d, quizzes: d.quizzes.filter(q => q.id !== quiz.id), attempts: d.attempts.filter(a => a.quizId !== quiz.id) })); say('اتحذف الكويز ودرجاته'); }}>حذف الكويز</button>
+        <button className="mini danger" onClick={() => { setDb((d: DB) => { const current = d.users.find(u => u.id === me.id); return current?.role === 'doctor' && current.subjectIds.includes(quiz.subjectId) ? { ...d, quizzes: d.quizzes.filter(q => q.id !== quiz.id), attempts: d.attempts.filter(a => a.quizId !== quiz.id) } : d; }); say('اتحذف الكويز ودرجاته'); }}>حذف الكويز</button>
       </div>
     </article>;
   })}</>;
@@ -431,7 +524,7 @@ function Student({ db, setDb, me, say }: { db: DB; setDb: any; me: User; say: (m
         {tab === 'subjects' && <>
           <div className="subjectChips">{mySubjects.map(s =>
             <button key={s.id} className={subject?.id === s.id ? 'on' : ''} onClick={() => setSubjectId(s.id)}>{s.name}</button>)}</div>
-          {subject && <LectureList db={db} subjectId={subject.id} />}
+          {subject && <LectureList db={db} me={me} subjectId={subject.id} />}
         </>}
         {tab === 'quizzes' && (taking
           ? <TakeQuiz db={db} setDb={setDb} me={me} quizId={taking} say={say} done={() => { setTaking(null); setTab('grades'); }} />
@@ -457,15 +550,31 @@ function Student({ db, setDb, me, say }: { db: DB; setDb: any; me: User; say: (m
 }
 
 function TakeQuiz({ db, setDb, me, quizId, say, done }: any) {
+  const currentStudent = db.users.find((u: User) => u.id === me.id);
   const quiz = db.quizzes.find((q: Quiz) => q.id === quizId);
   const [answers, setAnswers] = useState<number[]>(() => quiz ? quiz.questions.map(() => -1) : []);
-  if (!quiz) return <p className="empty">الكويز غير موجود.</p>;
+  if (!quiz || currentStudent?.role !== 'student' || !currentStudent.subjectIds.includes(quiz.subjectId)) return <p className="empty">الكويز غير متاح لحسابك.</p>;
+  if (db.attempts.some((a: Attempt) => a.quizId === quiz.id && a.studentId === me.id)) return <p className="empty">سبق أن سلّمت هذا الكويز، ولا يمكن حله مرة أخرى.</p>;
+  if (quiz.due && quiz.due < new Date().toISOString().slice(0, 10)) return <p className="empty">انتهى موعد تسليم هذا الكويز.</p>;
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     if (answers.some(a => a < 0)) { say('جاوب على كل الأسئلة الأول'); return; }
     const total = quiz.questions.reduce((a: number, q: Question) => a + q.points, 0);
     const score = quiz.questions.reduce((a: number, q: Question, i: number) => a + (answers[i] === q.correct ? q.points : 0), 0);
-    setDb((d: DB) => ({ ...d, attempts: [...d.attempts, { id: uid(), quizId: quiz.id, studentId: me.id, answers, score, total, at: new Date().toISOString().slice(0, 10) }] }));
+    let accepted = false;
+    setDb((d: DB) => {
+      const student = d.users.find(u => u.id === me.id);
+      const freshQuiz = d.quizzes.find(q => q.id === quiz.id);
+      if (student?.role !== 'student' || !freshQuiz || !student.subjectIds.includes(freshQuiz.subjectId)
+        || d.attempts.some(a => a.quizId === freshQuiz.id && a.studentId === me.id)
+        || (freshQuiz.due && freshQuiz.due < new Date().toISOString().slice(0, 10))
+        || answers.length !== freshQuiz.questions.length || answers.some(a => !Number.isInteger(a) || a < 0 || a > 3)) return d;
+      accepted = true;
+      const freshTotal = freshQuiz.questions.reduce((a: number, q: Question) => a + q.points, 0);
+      const freshScore = freshQuiz.questions.reduce((a: number, q: Question, i: number) => a + (answers[i] === q.correct ? q.points : 0), 0);
+      return { ...d, attempts: [...d.attempts, { id: uid(), quizId: freshQuiz.id, studentId: me.id, answers, score: freshScore, total: freshTotal, at: new Date().toISOString().slice(0, 10) }] };
+    });
+    if (!accepted) { say('تعذر تسليم الكويز؛ ربما سبق تسليمه أو انتهى موعده'); return; }
     say(`اتسلم الكويز — درجتك ${score} / ${total}`); done();
   };
   return <form className="formCard" onSubmit={submit}><h3>{quiz.title}</h3>
