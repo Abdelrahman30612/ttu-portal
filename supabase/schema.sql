@@ -1,0 +1,544 @@
+-- ============================================================================
+-- بوابة جامعة طيبة التكنولوجية (TTU Portal) — Supabase schema
+-- ----------------------------------------------------------------------------
+-- شغّل الملف ده مرة واحدة في Supabase Dashboard → SQL Editor → Run.
+-- آمن لإعادة التشغيل (idempotent قدر الإمكان).
+--
+-- نموذج الأمان:
+--   * الحسابات في Supabase Auth (كلمات السر مشفّرة عند Supabase، مش عندنا).
+--   * كل حساب له صف في profiles بدور (admin/doctor/student) وحالة
+--     (pending/approved/rejected). التسجيل الذاتي للطالب يبدأ pending
+--     ولا يرى أي بيانات قبل موافقة المسؤول (RLS).
+--   * RLS مفعّلة على كل الجداول: المسؤول يدير الكل، الدكتور مواده فقط،
+--     الطالب مواده ودرجاته فقط.
+--   * إجابات الكويز الصحيحة (quiz_questions.correct_index) لا تصل للطالب
+--     أبدًا: لا توجد policy قراءة للطالب على quiz_questions، والأسئلة
+--     تُجلب بـRPC بدون الإجابة، والتصحيح يتم على السيرفر بـRPC submit_quiz.
+--   * مفيش service_role key في الواجهة. إنشاء المسؤول للحسابات يتم بـ
+--     signUp من عميل ثانوي ثم تحديث الـprofile بصلاحيات المسؤول (انظر README).
+-- ============================================================================
+
+-- gen_random_uuid() مدمجة في Postgres 13+، لا حاجة لأي extension.
+
+-- ----------------------------------------------------------------------------
+-- الجداول
+-- ----------------------------------------------------------------------------
+
+create table if not exists public.profiles (
+  id uuid primary key references auth.users (id) on delete cascade,
+  email text not null unique check (email = lower(email) and position('@' in email) > 1 and char_length(email) <= 254),
+  name text not null check (char_length(trim(name)) between 1 and 100),
+  role text not null default 'student' check (role in ('admin', 'doctor', 'student')),
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  program text check (program is null or program in (
+    'تكنولوجيا الصناعات الخشبية',
+    'تكنولوجيا التصنيع الغذائي',
+    'تكنولوجيا خدمات السياحة والسفر',
+    'تكنولوجيا الخدمات الفندقية',
+    'تكنولوجيا الأغذية والمشروبات'
+  )),
+  -- مواد طلبها الطالب عند التسجيل الذاتي، تُنقل إلى student_subjects عند الموافقة
+  requested_subject_ids uuid[] not null default '{}',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.subjects (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique check (code ~ '^[A-Z0-9_-]{2,24}$'),
+  name text not null check (char_length(trim(name)) between 1 and 160),
+  program text not null check (program in (
+    'تكنولوجيا الصناعات الخشبية',
+    'تكنولوجيا التصنيع الغذائي',
+    'تكنولوجيا خدمات السياحة والسفر',
+    'تكنولوجيا الخدمات الفندقية',
+    'تكنولوجيا الأغذية والمشروبات'
+  )),
+  level text not null check (level in ('المستوى الأول', 'المستوى الثاني', 'المستوى الثالث', 'المستوى الرابع')),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.doctor_subjects (
+  doctor_id uuid not null references public.profiles (id) on delete cascade,
+  subject_id uuid not null references public.subjects (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (doctor_id, subject_id)
+);
+
+create table if not exists public.student_subjects (
+  student_id uuid not null references public.profiles (id) on delete cascade,
+  subject_id uuid not null references public.subjects (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (student_id, subject_id)
+);
+
+create table if not exists public.lectures (
+  id uuid primary key default gen_random_uuid(),
+  subject_id uuid not null references public.subjects (id) on delete cascade,
+  doctor_id uuid references public.profiles (id) on delete set null,
+  title text not null check (char_length(trim(title)) between 1 and 160),
+  url text not null check (
+    char_length(url) <= 2048 and (
+      url ~ '^https://(www\.youtube\.com/watch\?v=|youtu\.be/)[A-Za-z0-9_-]{6,20}$'
+      or url ~ '^https://drive\.google\.com/file/d/[A-Za-z0-9_-]{10,128}/view$'
+    )
+  ),
+  kind text not null check (kind in ('youtube', 'drive')),
+  description text not null default '' check (char_length(description) <= 600),
+  lecture_date date not null default current_date,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.quizzes (
+  id uuid primary key default gen_random_uuid(),
+  subject_id uuid not null references public.subjects (id) on delete cascade,
+  doctor_id uuid references public.profiles (id) on delete set null,
+  title text not null check (char_length(trim(title)) between 1 and 160),
+  due date,
+  -- مكررة من الأسئلة لتسهيل العرض على الطالب دون قراءة quiz_questions
+  question_count int not null default 0 check (question_count >= 0),
+  total_points int not null default 0 check (total_points >= 0),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.quiz_questions (
+  id uuid primary key default gen_random_uuid(),
+  quiz_id uuid not null references public.quizzes (id) on delete cascade,
+  position int not null check (position >= 0),
+  text text not null check (char_length(trim(text)) between 1 and 500),
+  options text[] not null check (cardinality(options) = 4),
+  correct_index int not null check (correct_index between 0 and 3),
+  points int not null check (points between 1 and 100),
+  unique (quiz_id, position)
+);
+
+create table if not exists public.quiz_attempts (
+  id uuid primary key default gen_random_uuid(),
+  quiz_id uuid not null references public.quizzes (id) on delete cascade,
+  student_id uuid not null references public.profiles (id) on delete cascade,
+  answers int[] not null,
+  score int not null check (score >= 0),
+  total int not null check (total >= 0 and score <= total),
+  created_at timestamptz not null default now(),
+  unique (quiz_id, student_id)
+);
+
+create index if not exists idx_doctor_subjects_subject on public.doctor_subjects (subject_id);
+create index if not exists idx_student_subjects_subject on public.student_subjects (subject_id);
+create index if not exists idx_lectures_subject on public.lectures (subject_id, created_at desc);
+create index if not exists idx_quizzes_subject on public.quizzes (subject_id, created_at desc);
+create index if not exists idx_questions_quiz on public.quiz_questions (quiz_id, position);
+create index if not exists idx_attempts_quiz on public.quiz_attempts (quiz_id);
+create index if not exists idx_attempts_student on public.quiz_attempts (student_id);
+create index if not exists idx_profiles_role_status on public.profiles (role, status);
+
+-- ----------------------------------------------------------------------------
+-- دوال مساعدة للصلاحيات (security definer لتجنّب recursion في RLS)
+-- ----------------------------------------------------------------------------
+
+create or replace function public.app_role()
+returns text language sql stable security definer set search_path = public as $$
+  select role from public.profiles where id = auth.uid() and status = 'approved'
+$$;
+
+create or replace function public.is_admin()
+returns boolean language sql stable security definer set search_path = public as $$
+  select coalesce(public.app_role() = 'admin', false)
+$$;
+
+create or replace function public.teaches(p_subject_id uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select public.app_role() = 'doctor' and exists (
+    select 1 from public.doctor_subjects
+    where doctor_id = auth.uid() and subject_id = p_subject_id
+  )
+$$;
+
+create or replace function public.enrolled(p_subject_id uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select public.app_role() = 'student' and exists (
+    select 1 from public.student_subjects
+    where student_id = auth.uid() and subject_id = p_subject_id
+  )
+$$;
+
+revoke all on function public.app_role(), public.is_admin(), public.teaches(uuid), public.enrolled(uuid) from public, anon;
+grant execute on function public.app_role(), public.is_admin(), public.teaches(uuid), public.enrolled(uuid) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- إنشاء profile تلقائيًا عند تسجيل حساب في Supabase Auth.
+-- دائمًا طالب pending مهما كانت الـmetadata — ترقية الدور/الاعتماد للمسؤول فقط.
+-- ----------------------------------------------------------------------------
+
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_name text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'name', '')), '');
+  v_program text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'program', '')), '');
+  v_requested uuid[] := '{}';
+begin
+  if v_program is not null and v_program not in (
+    'تكنولوجيا الصناعات الخشبية', 'تكنولوجيا التصنيع الغذائي',
+    'تكنولوجيا خدمات السياحة والسفر', 'تكنولوجيا الخدمات الفندقية',
+    'تكنولوجيا الأغذية والمشروبات'
+  ) then
+    v_program := null;
+  end if;
+  begin
+    select coalesce(array_agg(s.id), '{}') into v_requested
+    from public.subjects s
+    where s.id = any (
+      select (jsonb_array_elements_text(
+        case when jsonb_typeof(new.raw_user_meta_data -> 'subject_ids') = 'array'
+             then new.raw_user_meta_data -> 'subject_ids' else '[]'::jsonb end
+      ))::uuid
+    );
+  exception when others then
+    v_requested := '{}';
+  end;
+  insert into public.profiles (id, email, name, role, status, program, requested_subject_ids)
+  values (
+    new.id,
+    lower(new.email),
+    left(coalesce(v_name, split_part(new.email, '@', 1)), 100),
+    'student',
+    'pending',
+    v_program,
+    v_requested
+  )
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+create or replace function public.touch_updated_at()
+returns trigger language plpgsql as $$
+begin
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists profiles_touch on public.profiles;
+create trigger profiles_touch before update on public.profiles
+  for each row execute function public.touch_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- RLS
+-- ----------------------------------------------------------------------------
+
+alter table public.profiles enable row level security;
+alter table public.subjects enable row level security;
+alter table public.doctor_subjects enable row level security;
+alter table public.student_subjects enable row level security;
+alter table public.lectures enable row level security;
+alter table public.quizzes enable row level security;
+alter table public.quiz_questions enable row level security;
+alter table public.quiz_attempts enable row level security;
+
+-- profiles: صاحب الحساب يرى نفسه (حتى لو pending لعرض حالة الطلب)،
+-- المسؤول يرى ويدير الكل، الدكتور يرى طلاب مواده فقط (لعرض الدرجات).
+drop policy if exists profiles_select on public.profiles;
+create policy profiles_select on public.profiles for select to authenticated using (
+  id = auth.uid()
+  or public.is_admin()
+  or (
+    public.app_role() = 'doctor'
+    and role = 'student'
+    and exists (
+      select 1 from public.student_subjects ss
+      join public.doctor_subjects ds on ds.subject_id = ss.subject_id
+      where ss.student_id = profiles.id and ds.doctor_id = auth.uid()
+    )
+  )
+);
+
+-- التعديل (دور/حالة/برنامج/اسم) للمسؤول فقط. لا insert من الواجهة:
+-- الـprofile يُنشأ بالـtrigger عند signUp.
+drop policy if exists profiles_admin_update on public.profiles;
+create policy profiles_admin_update on public.profiles for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists profiles_admin_delete on public.profiles;
+create policy profiles_admin_delete on public.profiles for delete to authenticated
+  using (public.is_admin() and id <> auth.uid() and role <> 'admin');
+
+-- subjects: قائمة المواد عامة (تظهر في نموذج تسجيل الطالب قبل الدخول)،
+-- والإدارة للمسؤول فقط.
+drop policy if exists subjects_select on public.subjects;
+create policy subjects_select on public.subjects for select to anon, authenticated using (true);
+
+drop policy if exists subjects_admin_write on public.subjects;
+create policy subjects_admin_write on public.subjects for all to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+-- doctor_subjects / student_subjects: المسؤول يدير، وصاحب العلاقة يرى صفوفه،
+-- والدكتور يرى تسجيلات طلاب مواده.
+drop policy if exists doctor_subjects_select on public.doctor_subjects;
+create policy doctor_subjects_select on public.doctor_subjects for select to authenticated using (
+  public.is_admin() or doctor_id = auth.uid()
+);
+
+drop policy if exists doctor_subjects_admin_write on public.doctor_subjects;
+create policy doctor_subjects_admin_write on public.doctor_subjects for all to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists student_subjects_select on public.student_subjects;
+create policy student_subjects_select on public.student_subjects for select to authenticated using (
+  public.is_admin() or student_id = auth.uid() or public.teaches(subject_id)
+);
+
+drop policy if exists student_subjects_admin_write on public.student_subjects;
+create policy student_subjects_admin_write on public.student_subjects for all to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+-- lectures: يراها المسؤول ودكتور المادة وطلابها المسجلون؛ يديرها دكتور المادة.
+drop policy if exists lectures_select on public.lectures;
+create policy lectures_select on public.lectures for select to authenticated using (
+  public.is_admin() or public.teaches(subject_id) or public.enrolled(subject_id)
+);
+
+drop policy if exists lectures_doctor_insert on public.lectures;
+create policy lectures_doctor_insert on public.lectures for insert to authenticated
+  with check (doctor_id = auth.uid() and public.teaches(subject_id));
+
+drop policy if exists lectures_doctor_update on public.lectures;
+create policy lectures_doctor_update on public.lectures for update to authenticated
+  using (public.teaches(subject_id))
+  with check (doctor_id = auth.uid() and public.teaches(subject_id));
+
+drop policy if exists lectures_delete on public.lectures;
+create policy lectures_delete on public.lectures for delete to authenticated
+  using (public.is_admin() or public.teaches(subject_id));
+
+-- quizzes: نفس منطق المحاضرات. الإنشاء الفعلي من الواجهة عبر create_quiz RPC
+-- لضمان إدخال الأسئلة والمجاميع في transaction واحدة.
+drop policy if exists quizzes_select on public.quizzes;
+create policy quizzes_select on public.quizzes for select to authenticated using (
+  public.is_admin() or public.teaches(subject_id) or public.enrolled(subject_id)
+);
+
+drop policy if exists quizzes_doctor_insert on public.quizzes;
+create policy quizzes_doctor_insert on public.quizzes for insert to authenticated
+  with check (doctor_id = auth.uid() and public.teaches(subject_id));
+
+drop policy if exists quizzes_doctor_update on public.quizzes;
+create policy quizzes_doctor_update on public.quizzes for update to authenticated
+  using (public.teaches(subject_id))
+  with check (doctor_id = auth.uid() and public.teaches(subject_id));
+
+drop policy if exists quizzes_delete on public.quizzes;
+create policy quizzes_delete on public.quizzes for delete to authenticated
+  using (public.is_admin() or public.teaches(subject_id));
+
+-- quiz_questions: المسؤول ودكتور المادة فقط. لا policy للطالب إطلاقًا —
+-- الأسئلة تصل للطالب عبر get_quiz_questions بدون correct_index.
+drop policy if exists quiz_questions_select on public.quiz_questions;
+create policy quiz_questions_select on public.quiz_questions for select to authenticated using (
+  public.is_admin() or exists (
+    select 1 from public.quizzes q
+    where q.id = quiz_questions.quiz_id and public.teaches(q.subject_id)
+  )
+);
+
+drop policy if exists quiz_questions_write on public.quiz_questions;
+create policy quiz_questions_write on public.quiz_questions for all to authenticated
+  using (
+    public.is_admin() or exists (
+      select 1 from public.quizzes q
+      where q.id = quiz_questions.quiz_id and public.teaches(q.subject_id)
+    )
+  )
+  with check (
+    public.is_admin() or exists (
+      select 1 from public.quizzes q
+      where q.id = quiz_questions.quiz_id and public.teaches(q.subject_id)
+    )
+  );
+
+-- quiz_attempts: الطالب يرى محاولاته، الدكتور محاولات كويزات مواده،
+-- المسؤول الكل. لا insert/update/delete من الواجهة — التسليم عبر submit_quiz.
+drop policy if exists quiz_attempts_select on public.quiz_attempts;
+create policy quiz_attempts_select on public.quiz_attempts for select to authenticated using (
+  student_id = auth.uid()
+  or public.is_admin()
+  or exists (
+    select 1 from public.quizzes q
+    where q.id = quiz_attempts.quiz_id and public.teaches(q.subject_id)
+  )
+);
+
+-- ----------------------------------------------------------------------------
+-- RPCs
+-- ----------------------------------------------------------------------------
+
+-- أسئلة الكويز للطالب بدون الإجابات الصحيحة.
+create or replace function public.get_quiz_questions(p_quiz_id uuid)
+returns table (id uuid, "position" int, text text, options text[], points int)
+language plpgsql stable security definer set search_path = public as $$
+declare
+  v_subject uuid;
+begin
+  select qz.subject_id into v_subject from public.quizzes qz where qz.id = p_quiz_id;
+  if v_subject is null then
+    raise exception 'الكويز غير موجود';
+  end if;
+  if not (public.is_admin() or public.teaches(v_subject) or public.enrolled(v_subject)) then
+    raise exception 'ليست لديك صلاحية الوصول إلى هذا الكويز';
+  end if;
+  return query
+    select q.id, q.position, q.text, q.options, q.points
+    from public.quiz_questions q
+    where q.quiz_id = p_quiz_id
+    order by q.position;
+end;
+$$;
+
+-- تسليم الكويز والتصحيح على السيرفر. مرة واحدة، قبل آخر موعد،
+-- وللطالب المسجل في المادة والمعتمد فقط.
+create or replace function public.submit_quiz(p_quiz_id uuid, p_answers int[])
+returns table (score int, total int)
+language plpgsql security definer set search_path = public as $$
+declare
+  v_quiz public.quizzes%rowtype;
+  v_score int := 0;
+  v_total int := 0;
+  v_count int := 0;
+begin
+  if public.app_role() <> 'student' then
+    raise exception 'تسليم الكويز للطلاب المعتمدين فقط';
+  end if;
+  select * into v_quiz from public.quizzes where id = p_quiz_id;
+  if not found then
+    raise exception 'الكويز غير موجود';
+  end if;
+  if not public.enrolled(v_quiz.subject_id) then
+    raise exception 'أنت غير مسجل في مادة هذا الكويز';
+  end if;
+  if v_quiz.due is not null and v_quiz.due < current_date then
+    raise exception 'انتهى موعد تسليم هذا الكويز';
+  end if;
+  select count(*), coalesce(sum(points), 0) into v_count, v_total
+  from public.quiz_questions where quiz_id = p_quiz_id;
+  if v_count = 0 then
+    raise exception 'الكويز بلا أسئلة';
+  end if;
+  if p_answers is null or cardinality(p_answers) <> v_count
+     or exists (select 1 from unnest(p_answers) a where a is null or a < 0 or a > 3) then
+    raise exception 'إجابات غير صالحة';
+  end if;
+  select coalesce(sum(q.points), 0) into v_score
+  from public.quiz_questions q
+  where q.quiz_id = p_quiz_id
+    and p_answers[q.position + 1] = q.correct_index;
+  insert into public.quiz_attempts (quiz_id, student_id, answers, score, total)
+  values (p_quiz_id, auth.uid(), p_answers, v_score, v_total);
+  return query select v_score, v_total;
+exception
+  when unique_violation then
+    raise exception 'سبق أن سلّمت هذا الكويز، ولا يمكن حله مرة أخرى';
+end;
+$$;
+
+-- إنشاء كويز بأسئلته في transaction واحدة (دكتور المادة فقط).
+-- p_questions: [{"text": "...", "options": ["أ","ب","ج","د"], "correct": 0, "points": 5}, ...]
+create or replace function public.create_quiz(
+  p_subject_id uuid,
+  p_title text,
+  p_due date,
+  p_questions jsonb
+)
+returns uuid
+language plpgsql security definer set search_path = public as $$
+declare
+  v_quiz_id uuid;
+  v_total int := 0;
+  v_count int := 0;
+  q jsonb;
+  i int := 0;
+begin
+  if not public.teaches(p_subject_id) then
+    raise exception 'ليست لديك صلاحية إنشاء كويز في هذه المادة';
+  end if;
+  if char_length(trim(coalesce(p_title, ''))) not between 1 and 160 then
+    raise exception 'عنوان الكويز غير صالح';
+  end if;
+  if jsonb_typeof(p_questions) <> 'array'
+     or jsonb_array_length(p_questions) not between 1 and 50 then
+    raise exception 'عدد الأسئلة لازم من 1 إلى 50';
+  end if;
+  insert into public.quizzes (subject_id, doctor_id, title, due)
+  values (p_subject_id, auth.uid(), trim(p_title), p_due)
+  returning id into v_quiz_id;
+  for q in select value from jsonb_array_elements(p_questions) loop
+    if char_length(trim(coalesce(q ->> 'text', ''))) not between 1 and 500
+       or jsonb_typeof(q -> 'options') <> 'array'
+       or jsonb_array_length(q -> 'options') <> 4
+       or exists (
+         select 1 from jsonb_array_elements_text(q -> 'options') o
+         where char_length(trim(o)) not between 1 and 200
+       )
+       or (q ->> 'correct')::int not between 0 and 3
+       or (q ->> 'points')::int not between 1 and 100 then
+      raise exception 'سؤال غير صالح في الكويز';
+    end if;
+    insert into public.quiz_questions (quiz_id, position, text, options, correct_index, points)
+    values (
+      v_quiz_id, i, trim(q ->> 'text'),
+      array(select o.value from jsonb_array_elements_text(q -> 'options') with ordinality as o(value, ord) order by o.ord),
+      (q ->> 'correct')::int, (q ->> 'points')::int
+    );
+    v_total := v_total + (q ->> 'points')::int;
+    v_count := v_count + 1;
+    i := i + 1;
+  end loop;
+  update public.quizzes
+  set question_count = v_count, total_points = v_total
+  where id = v_quiz_id;
+  return v_quiz_id;
+end;
+$$;
+
+revoke all on function public.get_quiz_questions(uuid), public.submit_quiz(uuid, int[]), public.create_quiz(uuid, text, date, jsonb) from public, anon;
+grant execute on function public.get_quiz_questions(uuid), public.submit_quiz(uuid, int[]), public.create_quiz(uuid, text, date, jsonb) to authenticated;
+
+
+-- صلاحيات الجداول (RLS هي اللي بتحدد الصفوف فعليًا)
+grant select on public.subjects to anon, authenticated;
+grant select, insert, update, delete on
+  public.profiles, public.subjects, public.doctor_subjects, public.student_subjects,
+  public.lectures, public.quizzes, public.quiz_questions, public.quiz_attempts
+  to authenticated;
+revoke all on function public.handle_new_user(), public.touch_updated_at() from public, anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- Seed: مواد البرامج الخمسة (نفس مواد النموذج)
+-- ----------------------------------------------------------------------------
+
+insert into public.subjects (code, name, program, level) values
+  ('WOOD101', 'مقدمة في تكنولوجيا الأخشاب', 'تكنولوجيا الصناعات الخشبية', 'المستوى الأول'),
+  ('WOOD201', 'خواص الأخشاب واختبارات الجودة', 'تكنولوجيا الصناعات الخشبية', 'المستوى الثاني'),
+  ('TOUR101', 'مدخل إلى صناعة السياحة', 'تكنولوجيا خدمات السياحة والسفر', 'المستوى الأول'),
+  ('FOOD101', 'أساسيات التصنيع الغذائي', 'تكنولوجيا التصنيع الغذائي', 'المستوى الأول'),
+  ('HOTEL201', 'إدارة المكاتب الأمامية', 'تكنولوجيا الخدمات الفندقية', 'المستوى الثاني'),
+  ('FB301', 'تشغيل الأغذية والمشروبات', 'تكنولوجيا الأغذية والمشروبات', 'المستوى الثالث')
+on conflict (code) do nothing;
+
+-- ----------------------------------------------------------------------------
+-- أول مسؤول (Bootstrap) — خطوات يدوية مرة واحدة:
+--   1. أنشئ حسابك من واجهة المنصة («إنشاء حساب طالب») أو من
+--      Supabase Dashboard → Authentication → Add user.
+--   2. شغّل السطر التالي بعد استبدال الإيميل بإيميلك:
+--
+-- update public.profiles
+-- set role = 'admin', status = 'approved'
+-- where email = 'admin@ttu.edu.eg';
+--
+-- بعدها ادخل المنصة بنفس الحساب وهتلاقي لوحة المسؤول، ومنها تنشئ
+-- حسابات الدكاترة والطلاب أو تستوردها من Excel وتوافق على طلبات التسجيل.
+-- ----------------------------------------------------------------------------
