@@ -176,3 +176,28 @@ a.mini{text-decoration:none;color:var(--ink);display:inline-block}
 .demoLinks a{color:#f3e7cf;text-decoration:none;border:1px solid rgba(243,231,207,.45);border-radius:99px;padding:3px 12px}
 .demoLinks a:hover{border-color:var(--gold2)}
 .demoLinks a.on{background:var(--gold);color:#1c1a17;border-color:var(--gold)}
+
+/* audit2: فوتر مثبّت أسفل الشاشات القصيرة + هيدر موبايل مدمج */
+.appShell{min-height:100dvh;display:flex;flex-direction:column}
+.appShell>footer{margin-top:auto}
+.btn.small.ghost{border:1.5px solid var(--wine);min-height:40px}
+.captchaBox{max-width:100%;overflow:hidden}
+.captchaWidget{max-width:100%}
+@media(max-width:380px){
+  .captchaWidget{transform:scale(.86);transform-origin:center}
+  .loginCard{padding:24px 16px}
+}
+@media(max-width:860px){
+  .head{gap:10px;padding-top:8px;padding-bottom:8px}
+  .brand{gap:8px}
+  .brand small{display:none}
+  .brand b{font-size:16px}
+  .brand img{height:38px}
+  nav{gap:8px}
+  nav .btn.small{padding:7px 12px;font-size:13px;min-height:36px}
+  .topbar{font-size:11px}
+  .topbar .wrap{padding-top:5px;padding-bottom:5px}
+  .dash{padding:28px 16px 48px}
+  .wrap{padding:0 16px}
+  .foot{padding:32px 16px}
+}
