@@ -27,8 +27,9 @@
 --   * إجابات الكويز الصحيحة (quiz_questions.correct_index) لا تصل للطالب
 --     أبدًا: لا توجد policy قراءة للطالب على quiz_questions، والأسئلة
 --     تُجلب بـRPC بدون الإجابة، والتصحيح يتم على السيرفر بـRPC submit_quiz.
---   * مفيش service_role key في الواجهة. إنشاء المسؤول للحسابات يتم بـ
---     signUp من عميل ثانوي ثم تحديث الـprofile بصلاحيات المسؤول (انظر README).
+--   * مفيش service_role key في الواجهة. إنشاء المسؤول للحسابات يتم عبر
+--     Edge Function على السيرفر (admin-create-accounts)، والـsignUp من
+--     عميل ثانوي fallback بس لو غير منشورة (انظر README).
 -- ============================================================================
 
 -- gen_random_uuid() مدمجة في Postgres 13+، لا حاجة لأي extension.
