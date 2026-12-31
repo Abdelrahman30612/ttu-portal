@@ -153,3 +153,4 @@ a.mini{text-decoration:none;color:var(--ink);display:inline-block}
   .brand b{font-size:17px}
   .brand img{height:44px}
 }
+.captchaBox{margin:12px 0;display:flex;flex-direction:column;align-items:center;gap:6px}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import './styles.css';
 import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseClient';
 
@@ -132,6 +132,8 @@ export function detectVideo(rawUrl: string): { kind: Lecture['kind']; embed: str
 
 // Supabase/PostgREST يرجع 1000 صف كحد أقصى افتراضيًا بصمت — نجلب كل
 // القوائم الكبيرة بصفحات range متتالية حتى لا تختفي بيانات بلا خطأ.
+// كل استعلام مرتب ترتيبًا ثابتًا فريدًا (order('id') أو عمودا جدول الربط)
+// وإلا ممكن صفوف تتكرر أو تقع بين الصفحات بعد 1000 صف.
 const PAGE_SIZE = 1000;
 async function fetchAllRows(build: (from: number, to: number) => any): Promise<any[]> {
   const rows: any[] = [];
@@ -146,9 +148,9 @@ async function fetchAllRows(build: (from: number, to: number) => any): Promise<a
 async function fetchCatalog(): Promise<{ programs: Program[]; cohorts: Cohort[]; subjects: Subject[] }> {
   if (!supabase) return { programs: [], cohorts: [], subjects: [] };
   const [programRows, cohortRows, subjectRows] = await Promise.all([
-    fetchAllRows((from, to) => supabase!.from('programs').select('id, name, faculty_name, description, sort_order').order('sort_order').order('name').range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('cohorts').select('id, program_id, name, cohort_number, sort_order').order('sort_order').order('cohort_number').order('name').range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('subjects').select('id, code, name, program, program_id, level').order('created_at').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('programs').select('id, name, faculty_name, description, sort_order').order('sort_order').order('name').order('id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('cohorts').select('id, program_id, name, cohort_number, sort_order').order('sort_order').order('cohort_number').order('name').order('id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('subjects').select('id, code, name, program, program_id, level').order('created_at').order('id').range(from, to)),
   ]);
   const programs: Program[] = sortPrograms(programRows.map((r: any) => ({
     id: r.id, name: r.name, facultyName: r.faculty_name || '', description: r.description || '', sortOrder: r.sort_order ?? 0,
@@ -169,17 +171,17 @@ async function fetchDb(me: User): Promise<DB> {
   if (!supabase) return emptyDb;
   const [catalog, profileRows, doctorSubjectRows, studentSubjectRows, cohortSubjectRows, lectureRows, quizRows, attemptRows, questionRows] = await Promise.all([
     fetchCatalog(),
-    fetchAllRows((from, to) => supabase!.from('profiles').select('id, email, name, role, status, program, cohort, program_id, cohort_id, requested_subject_ids, excluded_subject_ids, created_at').order('created_at').range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('doctor_subjects').select('doctor_id, subject_id').range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('student_subjects').select('student_id, subject_id').range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('cohort_subjects').select('program, cohort, cohort_id, subject_id').range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('lectures').select('id, subject_id, doctor_id, title, url, kind, description, lecture_date').order('created_at', { ascending: false }).range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('quizzes').select('id, subject_id, doctor_id, title, due, question_count, total_points').order('created_at', { ascending: false }).range(from, to)),
-    fetchAllRows((from, to) => supabase!.from('quiz_attempts').select('id, quiz_id, student_id, answers, score, total, created_at').order('created_at', { ascending: false }).range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('profiles').select('id, email, name, role, status, program, cohort, program_id, cohort_id, requested_subject_ids, excluded_subject_ids, created_at').order('created_at').order('id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('doctor_subjects').select('doctor_id, subject_id').order('doctor_id').order('subject_id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('student_subjects').select('student_id, subject_id').order('student_id').order('subject_id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('cohort_subjects').select('program, cohort, cohort_id, subject_id').order('cohort_id').order('program').order('cohort').order('subject_id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('lectures').select('id, subject_id, doctor_id, title, url, kind, description, lecture_date').order('created_at', { ascending: false }).order('id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('quizzes').select('id, subject_id, doctor_id, title, due, question_count, total_points').order('created_at', { ascending: false }).order('id').range(from, to)),
+    fetchAllRows((from, to) => supabase!.from('quiz_attempts').select('id, quiz_id, student_id, answers, score, total, created_at').order('created_at', { ascending: false }).order('id').range(from, to)),
     // الطالب لا يقرأ quiz_questions أصلًا (RLS) — أسئلته تأتي بـRPC بدون الإجابات.
     me.role === 'student'
       ? Promise.resolve([] as any[])
-      : fetchAllRows((from, to) => supabase!.from('quiz_questions').select('id, quiz_id, position, text, options, correct_index, points').order('position').range(from, to)),
+      : fetchAllRows((from, to) => supabase!.from('quiz_questions').select('id, quiz_id, position, text, options, correct_index, points').order('quiz_id').order('position').order('id').range(from, to)),
   ]);
   const { programs, cohorts, subjects } = catalog;
   const programById = new Map(programs.map(p => [p.id, p]));
@@ -263,6 +265,7 @@ export default function App() {
   const [profile, setProfile] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
   const [view, setView] = useState<'home' | 'login' | 'dash'>('home');
+  const [passwordRecovery, setPasswordRecovery] = useState(false);
   const [catalogLoading, setCatalogLoading] = useState(isSupabaseConfigured);
   const [catalogError, setCatalogError] = useState('');
   const [toast, setToast] = useState('');
@@ -287,8 +290,10 @@ export default function App() {
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       setAuthUserId(session?.user.id ?? null);
       if (event === 'PASSWORD_RECOVERY') {
+        // شاشة تعيين كلمة سر جديدة تظهر قبل أي شاشة تانية — حتى لو الحساب
+        // pending/rejected، عشان يقدر يكمل الاسترجاع فعلًا.
+        setPasswordRecovery(true);
         setView('dash');
-        say('عيّن كلمة سر جديدة من «تغيير كلمة السر» فوق لوحتك');
       }
     });
     return () => sub.subscription.unsubscribe();
@@ -335,6 +340,7 @@ export default function App() {
     : null;
 
   const logout = async () => {
+    setPasswordRecovery(false);
     await supabase?.auth.signOut();
     setProfile(null); setDb(d => ({ ...emptyDb, programs: d.programs, cohorts: d.cohorts, subjects: d.subjects })); setView('home');
   };
@@ -663,6 +669,13 @@ export default function App() {
     </div></header>
 
     {!isSupabaseConfigured ? <SetupNotice />
+      : passwordRecovery && authUserId ? <main className="wrap loginWrap"><div className="loginCard">
+          <img src="/ttu-emblem.png" alt="" className="loginLogo" />
+          <h2>تعيين كلمة سر جديدة</h2>
+          <p className="muted">اكتب كلمة سر جديدة لحسابك{profile ? ` (${profile.email})` : ''} وبعدها كمّل دخولك بيها.</p>
+          <ChangePassword say={say} defaultOpen onDone={() => { setPasswordRecovery(false); setView('dash'); }} />
+          <button className="btn full ghost" onClick={logout}>تسجيل الخروج</button>
+        </div></main>
       : view === 'home' ? <Home goLogin={() => setView(me || authUserId ? 'dash' : 'login')} programs={db.programs} catalogLoading={catalogLoading} catalogError={catalogError} onRetryCatalog={loadCatalog} />
       : authLoading ? <main className="wrap loginWrap"><div className="loginCard"><h2>جاري التحميل…</h2><p className="muted">بنجهز حسابك وبياناتك</p></div></main>
       : profile && profile.status !== 'approved' ? <PendingNotice profile={profile} logout={logout} />
@@ -763,6 +776,83 @@ function Home({ goLogin, programs, catalogLoading, catalogError, onRetryCatalog 
   </>;
 }
 
+
+/* ---------------- CAPTCHA (hCaptcha / Turnstile) ----------------
+ * اختياري بالكامل: يشتغل بس لو site key موجود في env وقت البناء:
+ *   VITE_TURNSTILE_SITE_KEY=...        (Cloudflare Turnstile)
+ *   VITE_HCAPTCHA_SITE_KEY=...         (hCaptcha)
+ * أو VITE_CAPTCHA_SITE_KEY + VITE_CAPTCHA_PROVIDER=turnstile|hcaptcha.
+ * من غير مفتاح مفيش widget ولا token، والدخول والتسجيل يشتغلوا زي ما هما.
+ * التوكن بيتبعت لـSupabase Auth (captchaToken) في الدخول والتسجيل
+ * واسترجاع كلمة السر، ولازم نفس المزود ومفاتيحه يتفعّلوا في لوحة
+ * Supabase (Authentication → Bot and Abuse Protection) وإلا Supabase
+ * هيتجاهل التوكن. التوكن استعمال واحد: بنعيد رسم الـwidget بعد كل محاولة.
+ */
+const captchaConfig = (() => {
+  const env = import.meta.env as Record<string, string | undefined>;
+  const turnstileKey = env.VITE_TURNSTILE_SITE_KEY?.trim();
+  const hcaptchaKey = env.VITE_HCAPTCHA_SITE_KEY?.trim();
+  const genericKey = env.VITE_CAPTCHA_SITE_KEY?.trim();
+  const genericProvider = env.VITE_CAPTCHA_PROVIDER?.trim().toLowerCase();
+  if (turnstileKey) return { provider: 'turnstile' as const, siteKey: turnstileKey };
+  if (hcaptchaKey) return { provider: 'hcaptcha' as const, siteKey: hcaptchaKey };
+  if (genericKey && (genericProvider === 'turnstile' || genericProvider === 'hcaptcha'))
+    return { provider: genericProvider, siteKey: genericKey };
+  return null;
+})();
+
+function Captcha({ onToken }: { onToken: (token: string) => void }) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [loadErr, setLoadErr] = useState('');
+  useEffect(() => {
+    if (!captchaConfig || !boxRef.current) return;
+    const { provider, siteKey } = captchaConfig;
+    const w = window as any;
+    let widgetId: any = null;
+    let cancelled = false;
+    const render = () => {
+      if (cancelled || !boxRef.current) return;
+      const api = provider === 'turnstile' ? w.turnstile : w.hcaptcha;
+      if (!api?.render) { setLoadErr('تعذر تحميل التحقق الأمني — حدّث الصفحة وحاول تاني'); return; }
+      try {
+        widgetId = api.render(boxRef.current, {
+          sitekey: siteKey,
+          callback: (token: string) => onToken(token),
+          'expired-callback': () => onToken(''),
+          'error-callback': () => { onToken(''); setLoadErr('التحقق الأمني فشل — حاول تاني'); },
+        });
+      } catch { setLoadErr('تعذر تحميل التحقق الأمني — حدّث الصفحة وحاول تاني'); }
+    };
+    const src = provider === 'turnstile'
+      ? 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+      : 'https://js.hcaptcha.com/1/api.js?render=explicit';
+    const existing = document.querySelector<HTMLScriptElement>(`script[src="${src}"]`);
+    if (existing) {
+      if ((provider === 'turnstile' ? w.turnstile : w.hcaptcha)?.render) render();
+      else existing.addEventListener('load', render, { once: true });
+    } else {
+      const script = document.createElement('script');
+      script.src = src; script.async = true; script.defer = true;
+      script.onload = render;
+      script.onerror = () => { if (!cancelled) setLoadErr('تعذر تحميل التحقق الأمني — حدّث الصفحة وحاول تاني'); };
+      document.head.appendChild(script);
+    }
+    return () => {
+      cancelled = true;
+      const api = provider === 'turnstile' ? w.turnstile : w.hcaptcha;
+      try { if (widgetId != null && api?.remove) api.remove(widgetId); } catch { /* تنظيف فقط */ }
+      onToken('');
+    };
+    // onToken ثابت عمليًا (setState) — إعادة الرسم مقصودة بمفتاح key من الأب
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (!captchaConfig) return null;
+  return <div className="captchaBox">
+    <div ref={boxRef} />
+    {loadErr && <p className="err" role="alert">{loadErr}</p>}
+  </div>;
+}
+
 // حد محاولات محلي في الواجهة (حماية إضافية ضد الإغراق من نفس المتصفح؛
 // الحماية الحقيقية: Confirm email + CAPTCHA من إعدادات Supabase — README)
 const attemptGate = (key: string, max: number, windowMs: number) => {
@@ -777,8 +867,10 @@ const attemptGate = (key: string, max: number, windowMs: number) => {
   } catch { return true; }
 };
 
-function ChangePassword({ say }: { say: (m: string) => void }) {
-  const [open, setOpen] = useState(false);
+function ChangePassword({ say, defaultOpen = false, onDone }: {
+  say: (m: string) => void; defaultOpen?: boolean; onDone?: () => void;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   const [password, setPassword] = useState(''); const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false); const [err, setErr] = useState('');
   const submit = async (e: React.FormEvent) => {
@@ -792,12 +884,13 @@ function ChangePassword({ say }: { say: (m: string) => void }) {
       if (error) { setErr('تعذر تغيير كلمة السر: ' + error.message); return; }
       setPassword(''); setConfirm(''); setOpen(false);
       say('اتغيرت كلمة السر بنجاح');
+      onDone?.();
     } catch (e: any) { setErr('تعذر تغيير كلمة السر: ' + (e?.message || e)); }
     finally { setBusy(false); }
   };
   return <div className="wrap" style={{ paddingTop: 18 }}>
-    <button type="button" className="mini" onClick={() => setOpen(o => !o)}>
-      {open ? 'إغلاق تغيير كلمة السر' : '🔑 تغيير كلمة السر'}</button>
+    {!defaultOpen && <button type="button" className="mini" onClick={() => setOpen(o => !o)}>
+      {open ? 'إغلاق تغيير كلمة السر' : '🔑 تغيير كلمة السر'}</button>}
     {open && <form className="formCard" style={{ marginTop: 12 }} onSubmit={submit} noValidate>
       <h3>تغيير كلمة السر</h3>
       <div className="formGrid">
@@ -819,6 +912,11 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
   const [forgotDone, setForgotDone] = useState(false);
   const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaNonce, setCaptchaNonce] = useState(0);
+  // التوكن استعمال واحد: بعد كل محاولة نصفّره ونعيد رسم الـwidget
+  const resetCaptcha = () => { setCaptchaToken(''); setCaptchaNonce(n => n + 1); };
+  const captchaMissing = () => !!captchaConfig && !captchaToken;
   const [reg, setReg] = useState({ name: '', email: '', password: '', confirm: '', programId: '', cohortId: '' });
   const [regErr, setRegErr] = useState(''); const [regDone, setRegDone] = useState(false);
   // مواد الفرقة الافتراضية (من السيرفر) واختيار الطالب النهائي بعد التعديل
@@ -871,12 +969,13 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
     if (!supabase || busy) return;
     const normalized = email.trim().toLowerCase();
     if (!validEmail(normalized) || password.length > LIMITS.password) { setErr('بيانات الدخول غير صحيحة'); return; }
+    if (captchaMissing()) { setErr('أكمل التحقق الأمني الأول'); return; }
     if (!attemptGate('ttu-login-attempts', 10, 15 * 60 * 1000)) { setErr('محاولات دخول كتير — استنى شوية وحاول تاني'); return; }
     setBusy(true); setErr('');
     let error: any = null;
-    try { ({ error } = await supabase.auth.signInWithPassword({ email: normalized, password })); }
+    try { ({ error } = await supabase.auth.signInWithPassword({ email: normalized, password, options: captchaToken ? { captchaToken } : undefined })); }
     catch (e: any) { error = e; }
-    finally { setBusy(false); }
+    finally { setBusy(false); resetCaptcha(); }
     if (error) {
       setErr(/email not confirmed/i.test(error.message)
         ? 'حسابك لسه ما اتأكدش من البريد — افتح رسالة التأكيد اللي وصلتك الأول'
@@ -891,13 +990,17 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
     if (!supabase || busy) return;
     const normalized = email.trim().toLowerCase();
     if (!validEmail(normalized)) { setErr('اكتب بريدًا إلكترونيًا صحيحًا'); return; }
+    if (captchaMissing()) { setErr('أكمل التحقق الأمني الأول'); return; }
     if (!attemptGate('ttu-reset-attempts', 5, 60 * 60 * 1000)) { setErr('طلبات استرجاع كتير — استنى شوية وحاول تاني'); return; }
     setBusy(true); setErr('');
     try {
       // رسالة عامة دائمًا: لا نؤكد وجود الحساب من عدمه
-      await supabase.auth.resetPasswordForEmail(normalized, { redirectTo: window.location.origin + window.location.pathname });
+      await supabase.auth.resetPasswordForEmail(normalized, {
+        redirectTo: window.location.origin + window.location.pathname,
+        ...(captchaToken ? { captchaToken } : {}),
+      });
     } catch { /* نفس الرسالة العامة */ }
-    finally { setBusy(false); }
+    finally { setBusy(false); resetCaptcha(); }
     setForgotDone(true);
   };
 
@@ -920,6 +1023,7 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
     if (!finalSubjectIds.length) { setRegErr('اختار مادة واحدة على الأقل — مواد فرقتك الافتراضية معلّمة وتقدر تزود أو تشيل منها'); return; }
     // honeypot: حقل مخفي لا يملأه إنسان — لو اتملأ نتظاهر بالنجاح ونرمي الطلب
     if (honeypot) { setRegDone(true); return; }
+    if (captchaMissing()) { setRegErr('أكمل التحقق الأمني الأول'); return; }
     if (!attemptGate('ttu-register-attempts', 5, 60 * 60 * 1000)) { setRegErr('طلبات تسجيل كتير من المتصفح ده — استنى شوية وحاول تاني'); return; }
     setBusy(true); setRegErr('');
     let data: any = null; let error: any = null;
@@ -927,7 +1031,7 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
       ({ data, error } = await supabase.auth.signUp({
       email: regEmail,
       password: reg.password,
-      options: { data: {
+      options: { ...(captchaToken ? { captchaToken } : {}), data: {
         name,
         program_id: program.id, cohort_id: cohort.id,
         program: program.name, cohort: cohort.cohortNumber ?? null,
@@ -935,27 +1039,38 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
       } },
       }));
     } catch (e: any) { error = e; }
-    if (error) {
-      setBusy(false);
-      // رسالة عامة: لا نكشف هل البريد مسجل عندنا أم لا
-      setRegErr(/rate limit|too many/i.test(error.message || '')
-        ? 'طلبات كتير دلوقتي — استنى شوية وحاول تاني'
-        : 'تعذر إتمام الطلب بالبيانات دي — راجعها، ولو عندك حساب جرّب تسجيل الدخول أو استرجاع كلمة السر');
-      return;
-    }
-    if (data.user?.identities && data.user.identities.length === 0) {
-      // بريد له حساب/طلب قائم: نفس شاشة النجاح العامة دون تأكيد وجوده
+    resetCaptcha();
+    // تجربة واحدة متطابقة للبريد الجديد والمسجل أصلًا: نفس شاشة النجاح
+    // العامة ونفس التنبيه وتصفير النموذج، فلا نكشف هل البريد عندنا أم لا.
+    // (مع إيقاف Confirm email، Supabase بيرجع خطأ «already registered»
+    // للبريد الموجود ونجاحًا للجديد — بنعامل الاتنين بنفس الشكل هنا.
+    // الحل الجذري في README: تشغيل Confirm email أو endpoint على السيرفر.)
+    const finishRegistration = () => {
       setBusy(false); setRegDone(true);
       setReg({ name: '', email: '', password: '', confirm: '', programId: '', cohortId: '' });
       setDefaultSubjectIds([]); setSelectedSubjectIds([]);
+      say('اتبعت طلب إنشاء الحساب للمسؤول');
+    };
+    if (error) {
+      if (error.code === 'user_already_exists'
+        || /already registered|already exists|user already/i.test(error.message || '')) {
+        finishRegistration();
+        return;
+      }
+      setBusy(false);
+      setRegErr(/rate limit|too many/i.test(error.message || '')
+        ? 'طلبات كتير دلوقتي — استنى شوية وحاول تاني'
+        : 'تعذر إتمام الطلب بالبيانات دي — راجعها وحاول تاني');
+      return;
+    }
+    if (data.user?.identities && data.user.identities.length === 0) {
+      // بريد له حساب/طلب قائم (وضع Confirm email): نفس الشاشة العامة
+      finishRegistration();
       return;
     }
     // الحساب اتعمل بحالة pending؛ اقفل أي جلسة تلقائية عشان ما يدخلش قبل الموافقة.
     try { if (data.session) await supabase.auth.signOut(); } catch { /* الطلب وصل أصلًا */ }
-    setBusy(false); setRegDone(true);
-    setReg({ name: '', email: '', password: '', confirm: '', programId: '', cohortId: '' });
-    setDefaultSubjectIds([]); setSelectedSubjectIds([]);
-    say('اتبعت طلب إنشاء الحساب للمسؤول');
+    finishRegistration();
   };
 
   return <main className="wrap loginWrap">
@@ -977,6 +1092,7 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
         </div> : <form className="authForm" onSubmit={submitForgot} noValidate>
           <label>البريد الإلكتروني<input dir="ltr" type="email" autoComplete="email" maxLength={LIMITS.email} value={email} onChange={e => setEmail(e.target.value)} required /></label>
           {err && <p className="err" role="alert">{err}</p>}
+          <React.Fragment key={`forgot-${captchaNonce}`}><Captcha onToken={setCaptchaToken} /></React.Fragment>
           <button className="btn full" disabled={busy}>{busy ? 'جاري الإرسال…' : 'إرسال رابط الاسترجاع'}</button>
           <button type="button" className="mini" onClick={() => setMode('login')}>رجوع لتسجيل الدخول</button>
         </form>
@@ -985,6 +1101,7 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
           <label>البريد الجامعي<input dir="ltr" type="email" autoComplete="username" maxLength={LIMITS.email} value={email} onChange={e => setEmail(e.target.value)} required /></label>
           <label>كلمة السر<input dir="ltr" type="password" autoComplete="current-password" maxLength={LIMITS.password} value={password} onChange={e => setPassword(e.target.value)} required /></label>
           {err && <p className="err" role="alert">{err}</p>}
+          <React.Fragment key={`login-${captchaNonce}`}><Captcha onToken={setCaptchaToken} /></React.Fragment>
           <button className="btn full" disabled={busy}>{busy ? 'جاري الدخول…' : 'دخول'}</button>
           <button type="button" className="mini" onClick={() => { setMode('forgot'); setErr(''); }}>نسيت كلمة السر؟</button>
           <p className="muted loginNote">الطالب يقدر يعمل حساب بنفسه من «إنشاء حساب طالب» وبعد موافقة مسؤول النظام يقدر يدخل. حسابات الدكاترة ينشئها المسؤول أو يستوردها من Excel.</p>
@@ -1055,6 +1172,7 @@ function Login({ say, programs, cohorts, subjects, catalogLoading, catalogError,
           )}
           </>}
           {regErr && <p className="err" role="alert">{regErr}</p>}
+          <React.Fragment key={`register-${captchaNonce}`}><Captcha onToken={setCaptchaToken} /></React.Fragment>
           <button className="btn full" disabled={busy || catalogLoading || !!catalogError || programs.length === 0}>{busy ? 'جاري إرسال الطلب…' : 'إرسال طلب إنشاء الحساب'}</button>
           <p className="muted loginNote">الطلب بيروح لمسؤول النظام للمراجعة، والحساب بيُفعّل وتقدر تدخل بعد الموافقة بس. التسجيل الذاتي للطلاب فقط؛ الدكاترة حساباتهم من المسؤول.</p>
         </form>
@@ -1763,7 +1881,9 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
     if (ok) say(`اتحفظت فرقة ${st.name}: ${program.name} · ${displayCohortName(cohort.name, cohort.cohortNumber)}`);
   };
 
-  const deleteConfirmRow = (u: User, colSpan: number) => confirmDeleteUserId === u.id && (
+  const deleteConfirmRow = (u: User, colSpan: number) => {
+    const attemptCount = u.role === 'student' ? db.attempts.filter(a => a.studentId === u.id).length : 0;
+    return confirmDeleteUserId === u.id && (
     <tr className="expandedRow"><td colSpan={colSpan}>
       <div className="confirmBox" role="alertdialog" aria-label={`حذف حساب ${u.name}`}>
         <p><b>حذف حساب {u.role === 'doctor' ? 'الدكتور' : 'الطالب'} «{u.name}»؟</b></p>
@@ -1771,8 +1891,9 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
           <li>البريد: <b dir="ltr">{u.email}</b></li>
           {u.role === 'student' && <li>البرنامج والفرقة: <b>{u.program || 'غير محدد'} · {u.cohortName || 'فرقة غير محددة'}</b></li>}
           <li>مواد مرتبطة: <b>{u.subjectIds.length}</b></li>
+          {u.role === 'student' && <li>محاولات كويز ودرجاتها هتتحذف نهائيًا مع الحساب: <b>{attemptCount}</b></li>}
         </ul>
-        <p className="err">الحذف نهائي من المنصة ومش هيتراجع عنه.</p>
+        <p className="err">الحذف نهائي من المنصة ومش هيتراجع عنه{u.role === 'student' ? `، وبيشمل حذف ${attemptCount} محاولة كويز بدرجاتها وإجاباتها` : ''}.</p>
         <div className="rowActions">
           <button className="mini danger" disabled={deletingUser} onClick={() => remove(u)}>
             {deletingUser ? 'جاري الحذف…' : 'تأكيد حذف الحساب نهائيًا'}</button>
@@ -1780,7 +1901,8 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
         </div>
       </div>
     </td></tr>
-  );
+    );
+  };
 
   return <>
     <p className="muted">إضافة الحسابات يدويًا أو من تبويب «استيراد حسابات Excel» بواسطة المسؤول، وطلبات إنشاء حسابات الطلاب الذاتية تظهر في تبويب «طلبات التسجيل» لموافقتك.</p>
