@@ -852,7 +852,7 @@ begin
                 then q.points else 0 end
     from public.quiz_questions q
     where q.quiz_id = p_quiz_id
-    order by q.position;
+    order by q.position, q.id;
 end;
 $$;
 

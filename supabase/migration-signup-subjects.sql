@@ -3,7 +3,10 @@
 -- ----------------------------------------------------------------------------
 -- شغّل الملف ده مرة واحدة في Supabase Dashboard → SQL Editor → Run
 -- على قاعدة البيانات الحالية، بعد supabase/migration-cohorts.sql وقبل
--- نشر كود الواجهة الجديد. آمن على البيانات الحالية وآمن لإعادة التشغيل.
+-- نشر كود الواجهة الجديد. آمن على البيانات الحالية، وإعادة تشغيله
+-- آمنة فقط قبل أي ترقية أحدث منه؛ بعد الترقية للبرامج/الفرق
+-- الديناميكية أو إصلاحات الأمان، الحارس تحت بيوقف إعادة تشغيله فورًا
+-- عشان ما يرجّعش دوال قديمة.
 --
 -- النموذج:
 --   * عند إنشاء حساب الطالب تظهر مواد فرقته الافتراضية معلّمة، ويقدر
@@ -21,6 +24,25 @@
 --   * الطلبات القديمة المعلقة (قبل الميزة دي، requested_subject_ids فاضية)
 --     عند موافقتها تأخذ مواد فرقتها الافتراضية كما كان.
 -- ============================================================================
+
+-- ⚠️ حارس ترقية: الملف ده مرحلة قديمة. لو قاعدة البيانات اترقّت بعده
+-- (جداول programs/cohorts أو أعمدة program_id/cohort_id أو دالة
+-- get_cohort_subject_ids(uuid) أو إصلاحات الأمان)، إعادة تشغيله
+-- هترجّع دوال enrolled/handle_new_user/approve_registration قديمة —
+-- فبنوقف التنفيذ فورًا برسالة واضحة قبل أي تغيير.
+do $$
+begin
+  if to_regclass('public.programs') is not null
+     or to_regclass('public.cohorts') is not null
+     or exists (select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'profiles'
+                  and column_name in ('program_id', 'cohort_id'))
+     or to_regprocedure('public.get_cohort_subject_ids(uuid)') is not null
+     or to_regprocedure('public.sync_profile_program_cohort()') is not null
+     or to_regprocedure('public.admin_delete_user(uuid)') is not null then
+    raise exception 'ممنوع إعادة تشغيل migration-signup-subjects.sql: قاعدة البيانات مترقية لمرحلة أحدث (برامج/فرق ديناميكية أو إصلاحات أمان)، وإعادة تشغيله هترجّع دوال قديمة. لا تشغّله تاني — للترقية من حالتك الحالية شغّل migration-full-control.sql ثم migration-security-fixes.sql، أو راجع README.';
+  end if;
+end $$;
 
 alter table public.profiles
   add column if not exists requested_subject_ids uuid[] not null default '{}';
