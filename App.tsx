@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import './styles.css';
-import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseClient';
+import { supabase, isSupabaseConfigured } from './supabaseClient';
 
 /*
  * بوابة TTU على Supabase (منصة حقيقية، لا localStorage):
@@ -23,10 +23,9 @@ import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseCl
  * - إجابات الكويز الصحيحة لا تصل للطالب: الأسئلة تُجلب بـRPC بدون
  *   الإجابة، والتصحيح على السيرفر بـRPC submit_quiz.
  * - إنشاء المسؤول للحسابات (يدوي/Excel) عبر Edge Function على السيرفر
- *   (admin-create-accounts بـservice_role هناك فقط) فبيشتغل حتى لو
- *   CAPTCHA مفعّل. لو الـFunction غير منشورة، الواجهة بتقول كده صراحة
- *   وبتسقط للطريقة القديمة: signUp من عميل ثانوي بلا جلسة ثم تحديث
- *   الـprofile وربط المواد بصلاحيات المسؤول.
+ *   فقط (admin-create-accounts بـservice_role هناك فقط) فبيشتغل حتى لو
+ *   CAPTCHA مفعّل. لا يوجد مسار احتياطي signUp من الواجهة: لو فشلت
+ *   الـFunction تظهر رسالة «انشر الدالة أو اتأكد من الاتصال».
  *   لا يوجد service_role key في الواجهة إطلاقًا.
  */
 
@@ -52,7 +51,7 @@ type CohortInput = { programId: string; name: string; cohortNumber?: number; sor
 type SubjectInput = { code: string; name: string; programId: string; cohortId: string; level: string };
 type QuizResultRow = { position: number; text: string; options: string[]; studentAnswer: number; correctIndex: number; points: number; earnedPoints: number };
 type CreateAccountInput = { row?: number; name: string; email: string; password: string; role: 'doctor' | 'student'; programId?: string; cohortId?: string; subjectIds?: string[] };
-type CreateAccountResult = { ok: boolean; partial?: boolean; reason?: string };
+type CreateAccountResult = { ok: boolean; partial?: boolean; uncertain?: boolean; reason?: string };
 
 // طالب مرشح لفتح مادة الدكتور له (RPC بلا بريد: اسم/برنامج/فرقة/حالة فقط)
 type StudentCandidate = { studentId: string; name: string; programName?: string; cohortName?: string; cohortNumber?: number; enrolled: boolean; isDefault: boolean; isExtra: boolean; isExcluded: boolean };
@@ -63,8 +62,8 @@ type Actions = {
   setStudentCohort: (student: User, programId: string, cohortId: string) => Promise<boolean>;
   approveRequest: (req: RegistrationRequest) => Promise<boolean>;
   rejectRequest: (req: RegistrationRequest) => Promise<boolean>;
-  createAccount: (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; programId?: string; cohortId?: string }) => Promise<{ ok: boolean; notice?: string }>;
-  importAccounts: (rows: ImportRow[], onProgress: (done: number, total: number) => void) => Promise<{ created: ImportRow[]; partial: (ImportRow & { note: string })[]; failed: ImportError[]; notice?: string }>;
+  createAccount: (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; programId?: string; cohortId?: string }) => Promise<{ ok: boolean }>;
+  importAccounts: (rows: ImportRow[], onProgress: (done: number, total: number) => void) => Promise<{ created: ImportRow[]; partial: (ImportRow & { note: string })[]; uncertain: (ImportRow & { note: string })[]; failed: ImportError[] }>;
   restoreRequest: (req: RegistrationRequest) => Promise<boolean>;
   deleteUser: (id: string) => Promise<boolean>;
   addProgram: (input: ProgramInput) => Promise<boolean>;
@@ -446,105 +445,46 @@ function RealApp() {
     return false;
   };
 
-  // الطريقة القديمة (fallback بس لو Edge Function غير منشورة): إنشاء
-  // حساب بواسطة المسؤول دون service_role: signUp من عميل ثانوي بلا
-  // جلسة (جلستك لا تتأثر)، ثم تحديث الـprofile بالدور والاعتماد وربط
-  // المواد. بتقف لو CAPTCHA مفعّل في Supabase Auth لأن signUp بيحتاج توكن.
-  const createAccountLegacy = async (input: CreateAccountInput): Promise<CreateAccountResult> => {
-    const program = input.role === 'student' ? db.programs.find(p => p.id === input.programId) : undefined;
-    const cohort = input.role === 'student' ? db.cohorts.find(c => c.id === input.cohortId && c.programId === input.programId) : undefined;
-    if (input.role === 'student' && (!program || !cohort)) return { ok: false, reason: 'اختر برنامج الطالب وفرقة من فرق هذا البرنامج' };
-    const signupClient = createSignupClient();
-    if (!supabase || !signupClient) return { ok: false, reason: 'إعدادات Supabase ناقصة' };
-    const { data, error } = await signupClient.auth.signUp({
-      email: input.email,
-      password: input.password,
-      options: { data: input.role === 'student'
-        ? { name: input.name, program_id: program!.id, cohort_id: cohort!.id, program: program!.name, cohort: cohort!.cohortNumber ?? null }
-        : { name: input.name } },
-    });
-    if (error) return { ok: false, reason: error.message };
-    const newId = data.user?.id;
-    if (!newId || (data.user?.identities && data.user.identities.length === 0)) {
-      return { ok: false, reason: 'الإيميل مسجل بالفعل في المنصة' };
-    }
-    // الـtrigger ينشئ profile طالب pending فورًا؛ المسؤول يرقّيه ويعتمده.
-    let updateError: any = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const { error: err, count } = await supabase.from('profiles')
-        .update({ name: input.name, role: input.role, status: 'approved', program_id: program?.id ?? null, cohort_id: cohort?.id ?? null, program: program?.name ?? null, cohort: cohort?.cohortNumber ?? null }, { count: 'exact' })
-        .eq('id', newId);
-      updateError = err;
-      if (!err && count) { updateError = null; break; }
-      if (!err && !count) updateError = new Error('تحديث الـprofile لم يؤثر على أي صف');
-      await new Promise(r => setTimeout(r, 600));
-    }
-    if (updateError) return { ok: false, partial: true, reason: 'اتعمل حساب الدخول لكن تعذر اعتماده (التحديث لم يؤثر على أي صف أو فشل): ' + updateError.message + ' — الحساب موجود بحالة pending، راجعه من طلبات التسجيل أو احذفه قبل إعادة المحاولة' };
-    // تحقق إن اللي اتخزن هو اللي اختاره المسؤول بالضبط (برنامج/فرقة/دور/حالة)
-    const { data: stored, error: verifyError } = await supabase.from('profiles')
-      .select('role, status, program_id, cohort_id').eq('id', newId).maybeSingle();
-    if (verifyError || !stored || stored.role !== input.role || stored.status !== 'approved'
-      || (input.role === 'student' && (stored.program_id !== program!.id || stored.cohort_id !== cohort!.id))
-      || (input.role === 'doctor' && (stored.program_id || stored.cohort_id))) {
-      return { ok: false, partial: true, reason: 'اتعمل الحساب لكن بياناته المخزنة لا تطابق الاختيار — راجع حسابه في جدول الحسابات قبل استخدامه' };
-    }
-    const subjectIds = [...new Set(input.subjectIds || [])];
-    if (subjectIds.length) {
-      const table = input.role === 'doctor' ? 'doctor_subjects' : 'student_subjects';
-      const key = input.role === 'doctor' ? 'doctor_id' : 'student_id';
-      const { error: linkError } = await supabase.from(table)
-        .upsert(subjectIds.map(subject_id => ({ [key]: newId, subject_id })), { ignoreDuplicates: true });
-      if (linkError) return { ok: false, partial: true, reason: 'اتعمل الحساب واتعتمد، لكن تعذر ربط المواد: ' + linkError.message + ' — اربطها يدويًا من لوحة المسؤول' };
-    }
-    return { ok: true };
-  };
-
-  // إنشاء دفعة حسابات: Edge Function على السيرفر الأول (بتتحقق إن
+  // إنشاء دفعة حسابات عبر Edge Function على السيرفر فقط (بتتحقق إن
   // المستدعي مسؤول معتمد وبتنشئ بـservice_role هناك، فبتشتغل حتى لو
-  // CAPTCHA مفعّل). السقوط للطريقة القديمة بيحصل فقط لو الـFunction
-  // غير منشورة أصلًا (404) ومع رسالة واضحة؛ أي خطأ تاني (صلاحيات/
-  // سيرفر/شبكة بعد بدء التنفيذ) ما بنعيدش المحاولة بالطريقة القديمة
-  // عشان ما نعملش حسابات مكررة أو نصف منفذة بصمت.
+  // CAPTCHA مفعّل). لا يوجد مسار احتياطي signUp من الواجهة إطلاقًا:
+  // خطأ 404 لما الدالة تكون غير منشورة مش بيبان للمتصفح أصلًا حسب
+  // توثيق Supabase، فأي فشل في الاستدعاء أو رد ناقص معناه حالة الدفعة
+  // الحالية غير مؤكدة (ممكن تكون اتعملت على السيرفر والرد ضاع) —
+  // بنعلّمها uncertain عشان كلمات السر المتولدة تفضل في تقرير
+  // الاستيراد مع «راجع الحساب»، والدفعات اللي لسه ما اتبعتتش فشل مؤكد
+  // لأنها لم تُحاول أصلًا. لا إعادة محاولة تلقائية عشان ما تتكررش حسابات.
   const createAccountsBatch = async (
     inputs: CreateAccountInput[],
     onProgress?: (done: number, total: number) => void,
-  ): Promise<{ results: CreateAccountResult[]; notice?: string }> => {
+  ): Promise<{ results: CreateAccountResult[] }> => {
     if (!supabase) return { results: inputs.map(() => ({ ok: false, reason: 'إعدادات Supabase ناقصة' })) };
     const results: CreateAccountResult[] = new Array(inputs.length);
     const CHUNK = 50;
     let done = 0;
     for (let start = 0; start < inputs.length; start += CHUNK) {
       const chunk = inputs.slice(start, start + CHUNK);
-      const { data, error } = await supabase.functions.invoke('admin-create-accounts', {
-        body: { accounts: chunk },
-      });
-      if (error) {
-        const status = (error as any)?.context?.status;
-        const notDeployed = status === 404
-          || /function.*not found|not found.*function|404/i.test(error.message || '');
-        if (notDeployed && start === 0) {
-          const notice = 'Edge Function إنشاء الحسابات (admin-create-accounts) غير منشورة على Supabase، فهنكمل بالطريقة الحالية signUp من الواجهة — دي بتقف لو CAPTCHA مفعّل. انشرها من README عشان الإنشاء والاستيراد يشتغلوا مع CAPTCHA.';
-          say(notice);
-          for (let i = 0; i < inputs.length; i++) {
-            results[i] = await createAccountLegacy(inputs[i]);
-            onProgress?.(i + 1, inputs.length);
-          }
-          return { results, notice };
-        }
-        const reason = notDeployed
-          ? 'Edge Function إنشاء الحسابات اختفت أثناء التنفيذ — ما أعدناش المحاولة بالطريقة القديمة عشان ما تتكررش حسابات؛ راجع الحسابات اللي اتعملت قبل إعادة الاستيراد'
-          : 'تعذر إنشاء الحسابات عبر Edge Function: ' + (error.message || error)
-            + ' — ما أعدناش المحاولة بالطريقة القديمة عشان ما تتكررش حسابات';
-        for (let i = start; i < inputs.length; i++) {
-          results[i] = { ok: false, reason };
+      let data: any = null;
+      let error: any = null;
+      try {
+        ({ data, error } = await supabase.functions.invoke('admin-create-accounts', {
+          body: { accounts: chunk },
+        }));
+      } catch (e: any) {
+        error = e;
+      }
+      const rows = !error && Array.isArray(data?.results) ? data.results : null;
+      if (error || !rows || rows.length !== chunk.length) {
+        const detail = error ? (error.message || String(error)) : 'رد Edge Function غير مكتمل';
+        const uncertainReason = 'تعذر التأكد من إنشاء الحساب عبر Edge Function (admin-create-accounts): '
+          + detail + ' — انشر الدالة أو اتأكد من الاتصال، وراجع الحساب قبل إعادة الاستيراد؛ '
+          + 'كلمة السر المتولدة محفوظة في التقرير';
+        for (let i = start; i < start + chunk.length; i++) {
+          results[i] = { ok: false, uncertain: true, reason: uncertainReason };
           onProgress?.(i + 1, inputs.length);
         }
-        return { results };
-      }
-      const rows = Array.isArray(data?.results) ? data.results : null;
-      if (!rows || rows.length !== chunk.length) {
-        for (let i = start; i < inputs.length; i++) {
-          results[i] = { ok: false, reason: 'رد Edge Function غير مكتمل — راجع الحسابات اللي اتعملت قبل إعادة المحاولة عشان ما تتكررش' };
+        for (let i = start + chunk.length; i < inputs.length; i++) {
+          results[i] = { ok: false, reason: 'لم يُحاول إنشاء الحساب لأن دفعة سابقة فشلت — انشر الدالة أو اتأكد من الاتصال ثم أعد الاستيراد' };
           onProgress?.(i + 1, inputs.length);
         }
         return { results };
@@ -633,14 +573,15 @@ function RealApp() {
       await refresh(); return true;
     },
     createAccount: async (input) => {
-      const { results, notice } = await createAccountsBatch([input]);
+      const { results } = await createAccountsBatch([input]);
       const res = results[0] || { ok: false, reason: 'تعذر إنشاء الحساب' };
-      if (!res.ok) { say(res.reason || 'تعذر إنشاء الحساب'); return { ok: false, notice }; }
-      await refresh(); return { ok: true, notice };
+      if (!res.ok) { say(res.reason || 'تعذر إنشاء الحساب'); return { ok: false }; }
+      await refresh(); return { ok: true };
     },
     importAccounts: async (rows, onProgress) => {
-      const created: ImportRow[] = []; const partial: (ImportRow & { note: string })[] = []; const failed: ImportError[] = [];
-      const { results, notice } = await createAccountsBatch(
+      const created: ImportRow[] = []; const partial: (ImportRow & { note: string })[] = [];
+      const uncertain: (ImportRow & { note: string })[] = []; const failed: ImportError[] = [];
+      const { results } = await createAccountsBatch(
         rows.map(r => ({ row: r.row, name: r.name, email: r.email, password: r.password, role: r.role, programId: r.programId, cohortId: r.cohortId, subjectIds: r.subjectIds })),
         onProgress,
       );
@@ -650,10 +591,14 @@ function RealApp() {
         // نجاح جزئي: الحساب اتعمل فعلًا — نحتفظ بالصف وكلمة السر
         // المتولدة في التقرير بدل ما تضيع ويتحسب فشلًا كاملًا.
         else if (res.partial) partial.push({ ...r, note: res.reason || 'اتعمل الحساب جزئيًا' });
+        // فشل غير مؤكد (النت قطع/الرد ضاع): الحساب ممكن يكون اتعمل على
+        // السيرفر، فنحتفظ بالصف كله وكلمة سره المتولدة في التقرير مع
+        // «راجع الحساب» بدل ما تضيع وإعادة الاستيراد تقول الإيميل مسجل.
+        else if (res.uncertain) uncertain.push({ ...r, note: res.reason || 'راجع الحساب قبل إعادة الاستيراد' });
         else failed.push({ row: r.row, email: r.email, reason: res.reason || 'تعذر إنشاء الحساب' });
       });
       await refresh();
-      return { created, partial, failed, notice };
+      return { created, partial, uncertain, failed };
     },
     deleteUser: async (id) => {
       if (!supabase) return false;
@@ -903,13 +848,20 @@ function RealApp() {
             : <Student db={db} actions={actions} me={me} say={say} />)}</>
       : <Login say={say} faculties={db.faculties} programs={db.programs} cohorts={db.cohorts} subjects={db.subjects} catalogLoading={catalogLoading} catalogError={catalogError} onRetryCatalog={loadCatalog} onAuthed={() => setView('dash')} />}
 
-    <footer><div className="wrap foot">
-      <div className="brand light"><img src="/ttu-emblem.png" alt="" /><span><b>جامعة طيبة التكنولوجية</b><small>THEBES TECHNOLOGICAL UNIVERSITY</small></span></div>
-      <p>منطقة الجامعات — مدينة طيبة الجديدة، محافظة الأقصر، مصر</p>
-      <p className="note">بوابة تعلم غير رسمية لأغراض العرض والتطوير، ولا تمثل الموقع الرسمي للجامعة.</p>
-    </div></footer>
+    <SiteFooter />
     {toast && <div className="toast">{toast}</div>}
   </div>;
+}
+
+// فوتر واحد لكل الصفحات بنفس الشكل والحجم، وسطر التوقيع تحت خالص:
+// اسم عبدالرحمن رابط LinkedIn يفتح في تاب جديد.
+function SiteFooter() {
+  return <footer><div className="wrap foot">
+    <div className="brand light"><img src="/ttu-emblem.png" alt="" /><span><b>جامعة طيبة التكنولوجية</b><small>THEBES TECHNOLOGICAL UNIVERSITY</small></span></div>
+    <p>منطقة الجامعات — مدينة طيبة الجديدة، محافظة الأقصر، مصر</p>
+    <p className="note">بوابة تعلم غير رسمية لأغراض العرض والتطوير، ولا تمثل الموقع الرسمي للجامعة.</p>
+    <p className="creditLine">معمولة بواسطة <a href="https://www.linkedin.com/in/abdelrahman-%D9%90mustafa/" target="_blank" rel="noreferrer">عبدالرحمن مصطفى عبدالرازق</a></p>
+  </div></footer>;
 }
 
 function SetupNotice() {
@@ -1950,7 +1902,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
   const [progress, setProgress] = useState('');
   const [done, setDone] = useState<ImportRow[] | null>(null);
   const [partial, setPartial] = useState<(ImportRow & { note: string })[]>([]);
-  const [notice, setNotice] = useState('');
+  const [uncertain, setUncertain] = useState<(ImportRow & { note: string })[]>([]);
 
   const downloadTemplate = async () => {
     const { default: writeExcelFile } = await import('write-excel-file/browser');
@@ -1972,7 +1924,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
   };
 
   const parseFile = async (file: File) => {
-    setDone(null); setPartial([]); setNotice(''); setValid([]); setErrors([]); setFileName(file.name);
+    setDone(null); setPartial([]); setUncertain([]); setValid([]); setErrors([]); setFileName(file.name);
     if (!/\.(xlsx|csv)$/i.test(file.name)) { say('الملف لازم يكون Excel بصيغة xlsx أو CSV'); return; }
     if (file.size > 2 * 1024 * 1024) { say('حجم الملف أكبر من 2 ميجا'); return; }
     setBusy(true);
@@ -2097,12 +2049,12 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
     if (!valid.length || busy) return;
     setBusy(true); setProgress(`جاري إنشاء الحسابات… 0 / ${valid.length}`);
     try {
-      const { created, partial: partialRows, failed, notice: importNotice } = await actions.importAccounts(valid, (doneCount, total) =>
+      const { created, partial: partialRows, uncertain: uncertainRows, failed } = await actions.importAccounts(valid, (doneCount, total) =>
         setProgress(`جاري إنشاء الحسابات… ${doneCount} / ${total}`));
-      setDone(created); setPartial(partialRows); setNotice(importNotice || ''); setValid([]);
+      setDone(created); setPartial(partialRows); setUncertain(uncertainRows); setValid([]);
       if (failed.length) setErrors(prev => [...prev, ...failed]);
-      say(created.length || partialRows.length
-        ? `اتعمل ${created.length} حساب${partialRows.length ? ` و${partialRows.length} جزئيًا (كلمات سرهم في التقرير)` : ''}`
+      say(created.length || partialRows.length || uncertainRows.length
+        ? `اتعمل ${created.length} حساب${partialRows.length ? ` و${partialRows.length} جزئيًا` : ''}${uncertainRows.length ? ` و${uncertainRows.length} حالتهم غير مؤكدة — راجع الحساب (كلمات سرهم المتولدة في التقرير)` : ''}`
         : 'ما اتعملش أي حساب — راجع الأخطاء');
     } catch (e: any) {
       say('تعذر إكمال الاستيراد: ' + (e?.message || e));
@@ -2114,6 +2066,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
     const rows = [['الاسم', 'الإيميل', 'الدور', 'البرنامج', 'الفرقة', 'كلمة السر', 'المواد', 'الحالة'],
       ...done.map(r => [r.name, r.email, r.role === 'doctor' ? 'دكتور' : 'طالب', r.programName || '', r.cohortName || '', r.generated ? r.password : 'كما في الشيت', r.subjectCodes.join('، '), 'تم الإنشاء']),
       ...partial.map(r => [r.name, r.email, r.role === 'doctor' ? 'دكتور' : 'طالب', r.programName || '', r.cohortName || '', r.generated ? r.password : 'كما في الشيت', r.subjectCodes.join('، '), `جزئي — الحساب اتعمل: ${r.note}`]),
+      ...uncertain.map(r => [r.name, r.email, r.role === 'doctor' ? 'دكتور' : 'طالب', r.programName || '', r.cohortName || '', r.generated ? r.password : 'كما في الشيت', r.subjectCodes.join('، '), `غير مؤكد — راجع الحساب: ${r.note}`]),
       ...errors.map(e => ['', e.email, '', '', '', '', '', `خطأ صف ${e.row}: ${e.reason}`])];
     downloadFile('تقرير-إنشاء-حسابات-TTU.csv',
       new Blob(['\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\n')], { type: 'text/csv;charset=utf-8' }));
@@ -2148,9 +2101,12 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
         <tbody>{errors.slice(0, 50).map((e, i) => <tr key={i}><td>{e.row}</td><td dir="ltr">{e.email}</td><td className="err">{e.reason}</td></tr>)}</tbody></table></div>}
       <button className="btn" disabled={!valid.length || busy} onClick={createAll}>{busy ? 'جاري الإنشاء…' : `إنشاء ${valid.length} حساب مرة واحدة`}</button>
     </>}
-    {notice && <p className="err" role="alert">⚠️ {notice}</p>}
     {done && <div className="importDone">
-      <p className="ok">✅ اتعمل {done.length} حساب واتربطت موادهم{partial.length ? `، و${partial.length} حساب اتعمل جزئيًا (راجع حالتهم في التقرير — كلمات السر المتولدة محفوظة فيه)` : ''}. نزّل التقرير فيه الإيميلات وكلمات السر المتولدة لتوزيعها.</p>
+      <p className={done.length ? 'ok' : 'err'}>{done.length ? `✅ اتعمل ${done.length} حساب واتربطت موادهم` : 'ما اتأكدش إنشاء أي حساب'}{partial.length ? `، و${partial.length} حساب اتعمل جزئيًا (راجع حالتهم في التقرير — كلمات السر المتولدة محفوظة فيه)` : ''}{uncertain.length ? `، و${uncertain.length} حساب حالتهم غير مؤكدة — راجع الحساب قبل إعادة الاستيراد (كلمات السر المتولدة محفوظة في التقرير)` : ''}. نزّل التقرير فيه الإيميلات وكلمات السر المتولدة لتوزيعها.</p>
+      {uncertain.length > 0 && <div className="tableWrap"><table>
+        <thead><tr><th>صف</th><th>الاسم</th><th>الإيميل</th><th>الحالة</th></tr></thead>
+        <tbody>{uncertain.map(r => <tr key={r.row}><td>{r.row}</td><td>{r.name}</td><td dir="ltr">{r.email}</td>
+          <td className="err">غير مؤكد — راجع الحساب: {r.note}</td></tr>)}</tbody></table></div>}
       <button className="btn ghost" onClick={downloadReport}>تنزيل تقرير الإنشاء CSV</button>
     </div>}
   </div>;
@@ -2211,21 +2167,21 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
     }
     if (db.users.some(u => u.email === email) || db.registrationRequests.some(r => r.email === email)) { say('البريد مستخدم بالفعل أو له طلب قائم'); return; }
     setBusy(true);
-    let ok = false; let notice = '';
+    let ok = false;
     try {
       const res = await actions.createAccount({
         name, email, password: snapshot.password, role: snapshot.role as 'doctor' | 'student',
         programId: snapshot.role === 'student' ? snapshot.programId : undefined,
         cohortId: snapshot.role === 'student' ? snapshot.cohortId : undefined,
       });
-      ok = res.ok; notice = res.notice || '';
+      ok = res.ok;
     }
     catch (e: any) { say('تعذر إنشاء الحساب: ' + (e?.message || e)); }
     finally { setBusy(false); }
     if (ok) {
       // تصفير كامل بما فيه البرنامج والفرقة عشان مفيش اختيار قديم يتسرب لحساب جديد
       setForm({ name: '', email: '', password: '', role: snapshot.role, facultyId: '', programId: '', cohortId: '' });
-      say(notice ? 'اتضاف الحساب واتفعّل. ⚠️ ' + notice : 'اتضاف الحساب واتفعّل');
+      say('اتضاف الحساب واتفعّل');
     }
   };
 
@@ -3569,7 +3525,7 @@ function DemoApp({ mode }: { mode: DemoMode }) {
         }))],
       }));
       onProgress(rows.length, rows.length);
-      return { created: rows, partial: [], failed: [] };
+      return { created: rows, partial: [], uncertain: [], failed: [] };
     },
     deleteUser: async (id) => {
       update(draft => ({
@@ -3767,11 +3723,7 @@ function DemoApp({ mode }: { mode: DemoMode }) {
               ? <Doctor db={db} actions={actions} me={me} say={say} initialTab={DEMO_TAB} />
               : <Student db={db} actions={actions} me={me} say={say} initialTab={DEMO_TAB} />)}</>}
 
-    <footer><div className="wrap foot">
-      <div className="brand light"><img src="/ttu-emblem.png" alt="" /><span><b>جامعة طيبة التكنولوجية</b><small>THEBES TECHNOLOGICAL UNIVERSITY</small></span></div>
-      <p>منطقة الجامعات — مدينة طيبة الجديدة، محافظة الأقصر، مصر</p>
-      <p className="note">بوابة تعلم غير رسمية لأغراض العرض والتطوير، ولا تمثل الموقع الرسمي للجامعة.</p>
-    </div></footer>
+    <SiteFooter />
     {toast && <div className="toast">{toast}</div>}
   </div>;
 }

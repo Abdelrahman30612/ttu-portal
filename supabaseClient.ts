@@ -10,26 +10,14 @@ export const isSupabaseConfigured = Boolean(url && anonKey && /^https:\/\/.+\.su
  * العميل الرئيسي (جلسة المستخدم الحالي).
  * الـanon key آمن للنشر في الواجهة: الحماية الحقيقية هي RLS على السيرفر.
  * ممنوع وضع service_role key هنا أو في أي متغير VITE_ لأنه يصل للمتصفح.
+ *
+ * إنشاء المسؤول للحسابات (يدوي/Excel) بيتم عبر Edge Function
+ * admin-create-accounts على السيرفر فقط، ولا يوجد أي مسار احتياطي
+ * signUp من الواجهة: لو فشلت الدالة تظهر رسالة «انشر الدالة أو
+ * اتأكد من الاتصال» بدل محاولة بديلة ممكن تقف مع CAPTCHA أو تكرر حسابات.
  */
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(url!, anonKey!, {
       auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
     })
   : null;
-
-/**
- * عميل ثانوي بلا جلسة محفوظة، للطريقة القديمة الاحتياطية بس لو Edge
- * Function إنشاء الحسابات (admin-create-accounts) غير منشورة: المسؤول
- * ينشئ حسابات الدكاترة/الطلاب عبر signUp دون أن تُستبدل جلسته هو، ثم
- * يحدّث الـprofile بالدور والحالة approved ويربط المواد بصلاحياته.
- *
- * حدود الـfallback: بيقف لو CAPTCHA مفعّل في Supabase Auth (signUp
- * بيحتاج توكن)، وله rate limits. الطريقة الأساسية هي Edge Function
- * على السيرفر بـservice_role هناك فقط (انظر README).
- */
-export function createSignupClient(): SupabaseClient | null {
-  if (!isSupabaseConfigured) return null;
-  return createClient(url!, anonKey!, {
-    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-  });
-}

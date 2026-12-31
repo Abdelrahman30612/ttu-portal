@@ -51,6 +51,9 @@ footer{background:var(--wine);color:#f5ead2;margin-top:24px}
 .foot{padding:48px 24px;text-align:center}
 .brand.light{justify-content:center;color:#fff}.brand.light b{color:#fff}.brand.light img{background:#fff;border-radius:6px;padding:4px}
 .note{color:#d9c9a8;font-size:13px}
+.creditLine{margin:18px 0 0;font-size:14px;color:#f5ead2}
+.creditLine a{color:#fff;font-weight:800;text-decoration:underline;text-underline-offset:3px}
+.creditLine a:hover{color:var(--gold2)}
 @media(max-width:860px){.heroGrid,.grid2{grid-template-columns:1fr}.grid3,.links{grid-template-columns:1fr 1fr}.filters{grid-template-columns:1fr 1fr}h1{font-size:34px}nav{display:none}.statGrid{grid-template-columns:1fr 1fr}}
 @media(max-width:560px){.grid3,.links,.filters{grid-template-columns:1fr}.topbar span:last-child{display:none}}
 
