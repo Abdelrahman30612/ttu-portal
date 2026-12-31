@@ -6,7 +6,10 @@ import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseCl
  * بوابة TTU على Supabase (منصة حقيقية، لا localStorage):
  * - الحسابات في Supabase Auth، والبيانات في Postgres مع RLS صارمة
  *   (انظر supabase/schema.sql).
- * - الطالب يسجل ذاتيًا بحالة pending ولا يدخل قبل موافقة المسؤول.
+ * - الطالب يسجل ذاتيًا بحالة pending ويختار برنامجه وفرقته بس، ولا
+ *   يدخل قبل موافقة المسؤول؛ بعدها تظهر له مواد فرقته تلقائيًا.
+ * - المسؤول يحدد مواد كل فرقة (برنامج + سنة) من لوحته، ويقدر يضيف
+ *   لطالب معين مواد إضافية شايلها من فرقة تانية (student_subjects).
  * - الدكتور يرى مواده فقط، والطالب مواده ودرجاته فقط.
  * - إجابات الكويز الصحيحة لا تصل للطالب: الأسئلة تُجلب بـRPC بدون
  *   الإجابة، والتصحيح على السيرفر بـRPC submit_quiz.
@@ -17,22 +20,25 @@ import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseCl
 
 type Role = 'admin' | 'doctor' | 'student';
 type Status = 'pending' | 'approved' | 'rejected';
-type User = { id: string; name: string; email: string; role: Role; status: Status; program?: string; subjectIds: string[] };
+type User = { id: string; name: string; email: string; role: Role; status: Status; program?: string; cohort?: number; subjectIds: string[]; extraSubjectIds: string[] };
 type Subject = { id: string; code: string; name: string; program: string; level: string };
 type Lecture = { id: string; subjectId: string; doctorId: string; title: string; url: string; kind: 'youtube' | 'drive' | 'link'; date: string; desc: string };
 type Question = { text: string; options: string[]; correct: number; points: number };
 type Quiz = { id: string; subjectId: string; doctorId: string; title: string; due: string; questions: Question[]; questionCount: number; totalPoints: number };
 type Attempt = { id: string; quizId: string; studentId: string; answers: number[]; score: number; total: number; at: string };
-type RegistrationRequest = { id: string; name: string; email: string; program?: string; subjectIds: string[]; createdAt: string };
-type DB = { users: User[]; subjects: Subject[]; lectures: Lecture[]; quizzes: Quiz[]; attempts: Attempt[]; registrationRequests: RegistrationRequest[] };
-type ImportRow = { row: number; name: string; email: string; role: 'doctor' | 'student'; password: string; generated: boolean; subjectCodes: string[]; subjectIds: string[] };
+type CohortSubject = { program: string; cohort: number; subjectId: string };
+type RegistrationRequest = { id: string; name: string; email: string; program?: string; cohort?: number; subjectIds: string[]; createdAt: string };
+type DB = { users: User[]; subjects: Subject[]; cohortSubjects: CohortSubject[]; lectures: Lecture[]; quizzes: Quiz[]; attempts: Attempt[]; registrationRequests: RegistrationRequest[] };
+type ImportRow = { row: number; name: string; email: string; role: 'doctor' | 'student'; password: string; generated: boolean; subjectCodes: string[]; subjectIds: string[]; cohort?: number };
 type ImportError = { row: number; email: string; reason: string };
 
 type Actions = {
   toggleAssign: (user: User, subjectId: string) => Promise<boolean>;
+  toggleCohortSubject: (program: string, cohort: number, subjectId: string, has: boolean) => Promise<boolean>;
+  setStudentCohort: (student: User, program: string, cohort: number) => Promise<boolean>;
   approveRequest: (req: RegistrationRequest) => Promise<boolean>;
   rejectRequest: (req: RegistrationRequest) => Promise<boolean>;
-  createAccount: (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; program?: string }) => Promise<boolean>;
+  createAccount: (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; program?: string; cohort?: number }) => Promise<boolean>;
   importAccounts: (rows: ImportRow[], onProgress: (done: number, total: number) => void) => Promise<{ created: ImportRow[]; failed: ImportError[] }>;
   deleteUser: (id: string) => Promise<boolean>;
   addSubject: (input: { code: string; name: string; program: string; level: string }) => Promise<boolean>;
@@ -47,7 +53,9 @@ type Actions = {
 
 const PROGRAMS = ['تكنولوجيا الصناعات الخشبية', 'تكنولوجيا التصنيع الغذائي', 'تكنولوجيا خدمات السياحة والسفر', 'تكنولوجيا الخدمات الفندقية', 'تكنولوجيا الأغذية والمشروبات'];
 const LEVELS = ['المستوى الأول', 'المستوى الثاني', 'المستوى الثالث', 'المستوى الرابع'];
-const emptyDb: DB = { users: [], subjects: [], lectures: [], quizzes: [], attempts: [], registrationRequests: [] };
+const COHORTS = [1, 2, 3, 4];
+const cohortLabel = (c?: number) => c ? `الفرقة ${['الأولى', 'الثانية', 'الثالثة', 'الرابعة'][c - 1]}` : 'فرقة غير محددة';
+const emptyDb: DB = { users: [], subjects: [], cohortSubjects: [], lectures: [], quizzes: [], attempts: [], registrationRequests: [] };
 
 const LIMITS = { name: 100, email: 254, password: 128, title: 160, desc: 600, url: 2048, code: 24, question: 500, option: 200, questions: 50 };
 const cleanText = (value: unknown, max: number) => typeof value === 'string' ? value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, max) : '';
@@ -100,11 +108,12 @@ async function fetchSubjects(): Promise<Subject[]> {
 
 async function fetchDb(me: User): Promise<DB> {
   if (!supabase) return emptyDb;
-  const [subjects, profiles, doctorSubjects, studentSubjects, lectures, quizzes, attempts, questions] = await Promise.all([
+  const [subjects, profiles, doctorSubjects, studentSubjects, cohortSubjectsRes, lectures, quizzes, attempts, questions] = await Promise.all([
     fetchSubjects(),
-    supabase.from('profiles').select('id, email, name, role, status, program, requested_subject_ids, created_at').order('created_at'),
+    supabase.from('profiles').select('id, email, name, role, status, program, cohort, requested_subject_ids, created_at').order('created_at'),
     supabase.from('doctor_subjects').select('doctor_id, subject_id'),
     supabase.from('student_subjects').select('student_id, subject_id'),
+    supabase.from('cohort_subjects').select('program, cohort, subject_id'),
     supabase.from('lectures').select('id, subject_id, doctor_id, title, url, kind, description, lecture_date').order('created_at', { ascending: false }),
     supabase.from('quizzes').select('id, subject_id, doctor_id, title, due, question_count, total_points').order('created_at', { ascending: false }),
     supabase.from('quiz_attempts').select('id, quiz_id, student_id, answers, score, total, created_at').order('created_at', { ascending: false }),
@@ -113,21 +122,29 @@ async function fetchDb(me: User): Promise<DB> {
       ? Promise.resolve({ data: [] as any[], error: null })
       : supabase.from('quiz_questions').select('id, quiz_id, position, text, options, correct_index, points').order('position'),
   ]);
-  for (const res of [profiles, doctorSubjects, studentSubjects, lectures, quizzes, attempts, questions]) {
+  for (const res of [profiles, doctorSubjects, studentSubjects, cohortSubjectsRes, lectures, quizzes, attempts, questions]) {
     if ((res as any).error) throw (res as any).error;
   }
-  const subjectIdsOf = (userId: string, role: Role) => role === 'doctor'
-    ? (doctorSubjects.data || []).filter(r => r.doctor_id === userId).map(r => r.subject_id)
-    : role === 'student'
-      ? (studentSubjects.data || []).filter(r => r.student_id === userId).map(r => r.subject_id)
+  const cohortSubjects: CohortSubject[] = (cohortSubjectsRes.data || [])
+    .map(r => ({ program: r.program, cohort: r.cohort, subjectId: r.subject_id }));
+  const extraIdsOf = (userId: string) =>
+    (studentSubjects.data || []).filter(r => r.student_id === userId).map(r => r.subject_id);
+  // مواد الطالب الفعلية = مواد فرقته (برنامج + فرقة) ∪ مواده الإضافية الشايلها
+  const subjectIdsOf = (p: any) => p.role === 'doctor'
+    ? (doctorSubjects.data || []).filter(r => r.doctor_id === p.id).map(r => r.subject_id)
+    : p.role === 'student'
+      ? [...new Set([
+          ...cohortSubjects.filter(cs => cs.program === p.program && cs.cohort === p.cohort).map(cs => cs.subjectId),
+          ...extraIdsOf(p.id),
+        ])]
       : [];
   const allProfiles = profiles.data || [];
   const users: User[] = allProfiles
     .filter(p => p.status === 'approved')
-    .map(p => ({ id: p.id, name: p.name, email: p.email, role: p.role, status: p.status, program: p.program || undefined, subjectIds: subjectIdsOf(p.id, p.role) }));
+    .map(p => ({ id: p.id, name: p.name, email: p.email, role: p.role, status: p.status, program: p.program || undefined, cohort: p.cohort || undefined, subjectIds: subjectIdsOf(p), extraSubjectIds: p.role === 'student' ? extraIdsOf(p.id) : [] }));
   const registrationRequests: RegistrationRequest[] = allProfiles
     .filter(p => p.status === 'pending' && p.role === 'student')
-    .map(p => ({ id: p.id, name: p.name, email: p.email, program: p.program || undefined, subjectIds: p.requested_subject_ids || [], createdAt: (p.created_at || '').slice(0, 10) }));
+    .map(p => ({ id: p.id, name: p.name, email: p.email, program: p.program || undefined, cohort: p.cohort || undefined, subjectIds: p.requested_subject_ids || [], createdAt: (p.created_at || '').slice(0, 10) }));
   const questionsByQuiz = new Map<string, Question[]>();
   for (const q of questions.data || []) {
     const list = questionsByQuiz.get(q.quiz_id) || [];
@@ -137,6 +154,7 @@ async function fetchDb(me: User): Promise<DB> {
   return {
     users,
     subjects,
+    cohortSubjects,
     lectures: (lectures.data || []).map(l => ({ id: l.id, subjectId: l.subject_id, doctorId: l.doctor_id || '', title: l.title, url: l.url, kind: l.kind, date: l.lecture_date || '', desc: l.description || '' })),
     quizzes: (quizzes.data || []).map(q => ({
       id: q.id, subjectId: q.subject_id, doctorId: q.doctor_id || '', title: q.title, due: q.due || '',
@@ -187,14 +205,14 @@ export default function App() {
     (async () => {
       setAuthLoading(true);
       const { data, error } = await supabase.from('profiles')
-        .select('id, email, name, role, status, program').eq('id', authUserId).maybeSingle();
+        .select('id, email, name, role, status, program, cohort').eq('id', authUserId).maybeSingle();
       if (cancelled) return;
       if (error || !data) {
         setProfile(null); setAuthLoading(false);
         say('حسابك مش مكتمل في المنصة — تواصل مع مسؤول النظام');
         return;
       }
-      const p: User = { id: data.id, name: data.name, email: data.email, role: data.role, status: data.status, program: data.program || undefined, subjectIds: [] };
+      const p: User = { id: data.id, name: data.name, email: data.email, role: data.role, status: data.status, program: data.program || undefined, cohort: data.cohort || undefined, subjectIds: [], extraSubjectIds: [] };
       setProfile(p);
       if (p.status === 'approved') {
         try { const fresh = await fetchDb(p); if (!cancelled) setDb(fresh); }
@@ -206,7 +224,11 @@ export default function App() {
   }, [authUserId, say]);
 
   const me: User | null = profile && profile.status === 'approved'
-    ? { ...profile, subjectIds: db.users.find(u => u.id === profile.id)?.subjectIds || [] }
+    ? { ...profile,
+        cohort: db.users.find(u => u.id === profile.id)?.cohort ?? profile.cohort,
+        program: db.users.find(u => u.id === profile.id)?.program ?? profile.program,
+        subjectIds: db.users.find(u => u.id === profile.id)?.subjectIds || [],
+        extraSubjectIds: db.users.find(u => u.id === profile.id)?.extraSubjectIds || [] }
     : null;
 
   const logout = async () => {
@@ -218,7 +240,7 @@ export default function App() {
 
   // إنشاء حساب بواسطة المسؤول دون service_role: signUp من عميل ثانوي بلا
   // جلسة (جلستك لا تتأثر)، ثم تحديث الـprofile بالدور والاعتماد وربط المواد.
-  const createAccountInternal = async (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; program?: string; subjectIds?: string[] }): Promise<{ ok: boolean; reason?: string }> => {
+  const createAccountInternal = async (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; program?: string; cohort?: number; subjectIds?: string[] }): Promise<{ ok: boolean; reason?: string }> => {
     const signupClient = createSignupClient();
     if (!supabase || !signupClient) return { ok: false, reason: 'إعدادات Supabase ناقصة' };
     const { data, error } = await signupClient.auth.signUp({
@@ -235,7 +257,7 @@ export default function App() {
     let updateError: any = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       const { error: err, count } = await supabase.from('profiles')
-        .update({ name: input.name, role: input.role, status: 'approved', program: input.role === 'student' ? (input.program || null) : null }, { count: 'exact' })
+        .update({ name: input.name, role: input.role, status: 'approved', program: input.role === 'student' ? (input.program || null) : null, cohort: input.role === 'student' ? (input.cohort || null) : null }, { count: 'exact' })
         .eq('id', newId);
       updateError = err;
       if (!err && count) { updateError = null; break; }
@@ -258,23 +280,42 @@ export default function App() {
       if (!supabase) return false;
       const table = user.role === 'doctor' ? 'doctor_subjects' : 'student_subjects';
       const key = user.role === 'doctor' ? 'doctor_id' : 'student_id';
-      const has = user.subjectIds.includes(subjectId);
+      const has = (user.role === 'doctor' ? user.subjectIds : user.extraSubjectIds).includes(subjectId);
       const { error } = has
         ? await supabase.from(table).delete().eq(key, user.id).eq('subject_id', subjectId)
         : await supabase.from(table).insert({ [key]: user.id, subject_id: subjectId });
       if (error) return fail(error);
       await refresh(); return true;
     },
+    toggleCohortSubject: async (program, cohort, subjectId, has) => {
+      if (!supabase) return false;
+      const { error } = has
+        ? await supabase.from('cohort_subjects').delete()
+            .eq('program', program).eq('cohort', cohort).eq('subject_id', subjectId)
+        : await supabase.from('cohort_subjects').insert({ program, cohort, subject_id: subjectId });
+      if (error) return fail(error);
+      await refresh(); return true;
+    },
+    setStudentCohort: async (student, program, cohort) => {
+      if (!supabase) return false;
+      const { error } = await supabase.from('profiles')
+        .update({ program, cohort }).eq('id', student.id);
+      if (error) return fail(error);
+      await refresh(); return true;
+    },
     approveRequest: async (req) => {
       if (!supabase) return false;
       const program = req.program || db.subjects.find(s => s.id === req.subjectIds[0])?.program || PROGRAMS[0];
+      const cohort = req.cohort && COHORTS.includes(req.cohort) ? req.cohort : 1;
       const { error } = await supabase.from('profiles')
-        .update({ role: 'student', status: 'approved', program, requested_subject_ids: [] }).eq('id', req.id);
+        .update({ role: 'student', status: 'approved', program, cohort, requested_subject_ids: [] }).eq('id', req.id);
       if (error) return fail(error);
-      const subjectIds = req.subjectIds.filter(id => db.subjects.some(s => s.id === id));
-      if (subjectIds.length) {
+      // مواد الفرقة تظهر تلقائيًا؛ أي مواد قديمة مختارة عند التسجيل
+      // (قبل نظام الفرق) تتحول لمواد إضافية عشان ما تضيعش.
+      const legacyIds = req.subjectIds.filter(id => db.subjects.some(s => s.id === id));
+      if (legacyIds.length) {
         const { error: linkError } = await supabase.from('student_subjects')
-          .upsert(subjectIds.map(subject_id => ({ student_id: req.id, subject_id })), { ignoreDuplicates: true });
+          .upsert(legacyIds.map(subject_id => ({ student_id: req.id, subject_id })), { ignoreDuplicates: true });
         if (linkError) return fail(linkError);
       }
       await refresh(); return true;
@@ -295,7 +336,7 @@ export default function App() {
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
         const program = r.role === 'student' ? (db.subjects.find(s => s.id === r.subjectIds[0])?.program || PROGRAMS[0]) : undefined;
-        const res = await createAccountInternal({ name: r.name, email: r.email, password: r.password, role: r.role, program, subjectIds: r.subjectIds });
+        const res = await createAccountInternal({ name: r.name, email: r.email, password: r.password, role: r.role, program, cohort: r.cohort, subjectIds: r.subjectIds });
         if (res.ok) created.push(r);
         else failed.push({ row: r.row, email: r.email, reason: res.reason || 'تعذر إنشاء الحساب' });
         onProgress(i + 1, rows.length);
@@ -386,13 +427,13 @@ export default function App() {
       : view === 'home' ? <Home goLogin={() => setView(me || authUserId ? 'dash' : 'login')} />
       : authLoading ? <main className="wrap loginWrap"><div className="loginCard"><h2>جاري التحميل…</h2><p className="muted">بنجهز حسابك وبياناتك</p></div></main>
       : profile && profile.status !== 'approved' ? <PendingNotice profile={profile} logout={logout} />
-      : view === 'login' && !me ? <Login subjects={db.subjects} say={say} onAuthed={() => setView('dash')} />
+      : view === 'login' && !me ? <Login say={say} onAuthed={() => setView('dash')} />
       : me ? (me.role === 'admin'
           ? <Admin db={db} actions={actions} me={me} say={say} />
           : me.role === 'doctor'
             ? <Doctor db={db} actions={actions} me={me} say={say} />
             : <Student db={db} actions={actions} me={me} say={say} />)
-      : <Login subjects={db.subjects} say={say} onAuthed={() => setView('dash')} />}
+      : <Login say={say} onAuthed={() => setView('dash')} />}
 
     <footer><div className="wrap foot">
       <div className="brand light"><img src="/ttu-emblem.png" alt="" /><span><b>جامعة طيبة التكنولوجية</b><small>THEBES TECHNOLOGICAL UNIVERSITY</small></span></div>
@@ -462,12 +503,11 @@ function Home({ goLogin }: { goLogin: () => void }) {
   </>;
 }
 
-function Login({ subjects, say, onAuthed }: { subjects: Subject[]; say: (m: string) => void; onAuthed: () => void }) {
+function Login({ say, onAuthed }: { say: (m: string) => void; onAuthed: () => void }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const [reg, setReg] = useState({ name: '', email: '', password: '', confirm: '', program: '' });
-  const [regSubjects, setRegSubjects] = useState<string[]>([]);
+  const [reg, setReg] = useState({ name: '', email: '', password: '', confirm: '', program: '', cohort: '' });
   const [regErr, setRegErr] = useState(''); const [regDone, setRegDone] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
@@ -496,12 +536,13 @@ function Login({ subjects, say, onAuthed }: { subjects: Subject[]; say: (m: stri
     if (!validEmail(regEmail)) { setRegErr('اكتب بريدًا إلكترونيًا صحيحًا'); return; }
     if (reg.password.length < 8 || reg.password.length > LIMITS.password) { setRegErr('كلمة السر لازم من 8 إلى 128 حرفًا'); return; }
     if (reg.password !== reg.confirm) { setRegErr('كلمة السر وتأكيدها مش متطابقين'); return; }
-    if (reg.program && !PROGRAMS.includes(reg.program)) { setRegErr('اختر برنامجًا صحيحًا أو سيبه فاضي'); return; }
+    if (!PROGRAMS.includes(reg.program)) { setRegErr('اختر برنامجك'); return; }
+    if (!COHORTS.includes(Number(reg.cohort))) { setRegErr('اختر فرقتك'); return; }
     setBusy(true); setRegErr('');
     const { data, error } = await supabase.auth.signUp({
       email: regEmail,
       password: reg.password,
-      options: { data: { name, program: reg.program || null, subject_ids: regSubjects.filter(id => subjects.some(s => s.id === id)) } },
+      options: { data: { name, program: reg.program, cohort: Number(reg.cohort) } },
     });
     if (error) {
       setBusy(false);
@@ -518,7 +559,7 @@ function Login({ subjects, say, onAuthed }: { subjects: Subject[]; say: (m: stri
     // الحساب اتعمل بحالة pending؛ اقفل أي جلسة تلقائية عشان ما يدخلش قبل الموافقة.
     if (data.session) await supabase.auth.signOut();
     setBusy(false); setRegDone(true);
-    setReg({ name: '', email: '', password: '', confirm: '', program: '' }); setRegSubjects([]);
+    setReg({ name: '', email: '', password: '', confirm: '', program: '', cohort: '' });
     say('اتبعت طلب إنشاء الحساب للمسؤول');
   };
 
@@ -553,16 +594,15 @@ function Login({ subjects, say, onAuthed }: { subjects: Subject[]; say: (m: stri
           <label>البريد الإلكتروني<input dir="ltr" type="email" autoComplete="email" maxLength={LIMITS.email} value={reg.email} onChange={e => setReg({ ...reg, email: e.target.value })} required /></label>
           <label>كلمة السر<input dir="ltr" type="password" autoComplete="new-password" minLength={8} maxLength={LIMITS.password} value={reg.password} onChange={e => setReg({ ...reg, password: e.target.value })} required /></label>
           <label>تأكيد كلمة السر<input dir="ltr" type="password" autoComplete="new-password" minLength={8} maxLength={LIMITS.password} value={reg.confirm} onChange={e => setReg({ ...reg, confirm: e.target.value })} required /></label>
-          <label>البرنامج (اختياري)<select value={reg.program} onChange={e => setReg({ ...reg, program: e.target.value })}>
-            <option value="">لسه ما اخترتش / غير محدد</option>
+          <label>البرنامج<select value={reg.program} onChange={e => setReg({ ...reg, program: e.target.value })} required>
+            <option value="">اختر برنامجك</option>
             {PROGRAMS.map(p => <option key={p} value={p}>{p}</option>)}
           </select></label>
-          <fieldset className="regSubjects"><legend>المواد اللي عاوز تسجل فيها (اختياري)</legend>
-            <div className="checkGrid">{subjects.map(s => <label key={s.id} className="check">
-              <input type="checkbox" checked={regSubjects.includes(s.id)}
-                onChange={() => setRegSubjects(ids => ids.includes(s.id) ? ids.filter(id => id !== s.id) : [...ids, s.id])} />
-              {s.name} <small>({s.code})</small></label>)}</div>
-          </fieldset>
+          <label>الفرقة<select value={reg.cohort} onChange={e => setReg({ ...reg, cohort: e.target.value })} required>
+            <option value="">اختر فرقتك</option>
+            {COHORTS.map(c => <option key={c} value={c}>{cohortLabel(c)}</option>)}
+          </select></label>
+          <p className="muted loginNote">مش محتاج تختار مواد — مواد فرقتك هتظهر لك تلقائيًا بعد موافقة مسؤول النظام.</p>
           {regErr && <p className="err" role="alert">{regErr}</p>}
           <button className="btn full" disabled={busy}>{busy ? 'جاري إرسال الطلب…' : 'إرسال طلب إنشاء الحساب'}</button>
           <p className="muted loginNote">الطلب بيروح لمسؤول النظام للمراجعة، والحساب بيُفعّل وتقدر تدخل بعد الموافقة بس. التسجيل الذاتي للطلاب فقط؛ الدكاترة حساباتهم من المسؤول.</p>
@@ -588,7 +628,7 @@ function Admin({ db, actions, me, say }: { db: DB; actions: Actions; me: User; s
 
   return <main className="wrap dash">
     <h2>لوحة المسؤول</h2><div className="rule" />
-    <Tabs tab={tab} setTab={setTab} tabs={[['overview', 'نظرة عامة'], ['requests', `طلبات التسجيل (${db.registrationRequests.length})`], ['assign', 'صلاحيات الدكاترة'], ['users', 'الدكاترة والطلاب'], ['import', 'استيراد حسابات Excel'], ['subjects', 'المواد']]} />
+    <Tabs tab={tab} setTab={setTab} tabs={[['overview', 'نظرة عامة'], ['requests', `طلبات التسجيل (${db.registrationRequests.length})`], ['cohorts', 'الفرق وموادها'], ['assign', 'صلاحيات الدكاترة'], ['users', 'الدكاترة والطلاب'], ['import', 'استيراد حسابات Excel'], ['subjects', 'المواد']]} />
     {tab === 'overview' && <>
       <div className="statRow">
         <Stat n={doctors.length} l="دكتور" /><Stat n={students.length} l="طالب" /><Stat n={db.subjects.length} l="مادة" />
@@ -600,6 +640,7 @@ function Admin({ db, actions, me, say }: { db: DB; actions: Actions; me: User; s
           <td>{doctors.filter(d => d.subjectIds.includes(s.id)).map(d => d.name).join('، ') || <span className="err">غير مُسندة</span>}</td></tr>)}</tbody></table></div>
     </>}
     {tab === 'requests' && <RegistrationRequestsAdmin db={db} actions={actions} say={say} />}
+    {tab === 'cohorts' && <CohortsAdmin db={db} actions={actions} say={say} />}
     {tab === 'assign' && <>
       <p className="muted">علّم على المادة لمنحها للدكتور، وشيل العلامة لسحبها. الدكتور لا يرى إلا مواده الممنوحة.</p>
       {doctors.length === 0 && <p className="empty">لسه مفيش دكاترة — ضيفهم من تبويب «الدكاترة والطلاب» أو استوردهم من Excel.</p>}
@@ -616,6 +657,41 @@ function Admin({ db, actions, me, say }: { db: DB; actions: Actions; me: User; s
   </main>;
 }
 
+function CohortsAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m: string) => void }) {
+  const [program, setProgram] = useState(PROGRAMS[0]);
+  const [cohort, setCohort] = useState(1);
+  const programSubjects = db.subjects.filter(s => s.program === program);
+  const cohortSubjectIds = db.cohortSubjects
+    .filter(cs => cs.program === program && cs.cohort === cohort).map(cs => cs.subjectId);
+  const studentsCount = db.users.filter(u => u.role === 'student' && u.program === program && u.cohort === cohort).length;
+  const toggle = async (subjectId: string) => {
+    if (await actions.toggleCohortSubject(program, cohort, subjectId, cohortSubjectIds.includes(subjectId)))
+      say(`اتحدثت مواد ${cohortLabel(cohort)} — ${program}`);
+  };
+  return <>
+    <p className="muted">حدّد مواد كل فرقة: اختر البرنامج والفرقة وعلّم على موادها. أي تعديل ينعكس فورًا على كل طلاب الفرقة، والطالب الجديد بيختار فرقته بس عند التسجيل فتظهر له المواد دي بعد موافقتك.</p>
+    <div className="formGrid" style={{ marginBottom: 18 }}>
+      <label>البرنامج<select value={program} onChange={e => setProgram(e.target.value)}>
+        {PROGRAMS.map(p => <option key={p} value={p}>{p}</option>)}</select></label>
+      <label>الفرقة<select value={cohort} onChange={e => setCohort(Number(e.target.value))}>
+        {COHORTS.map(c => <option key={c} value={c}>{cohortLabel(c)}</option>)}</select></label>
+    </div>
+    <article className="card">
+      <h3>{cohortLabel(cohort)} — {program}</h3>
+      <p className="muted">{cohortSubjectIds.length} مادة محددة للفرقة · {studentsCount} طالب مسجل فيها</p>
+      {programSubjects.length === 0
+        ? <p className="empty">لسه مفيش مواد للبرنامج ده — ضيفها من تبويب «المواد» الأول.</p>
+        : <div className="checkGrid">{programSubjects.map(s => <label key={s.id} className="check">
+            <input type="checkbox" checked={cohortSubjectIds.includes(s.id)} onChange={() => toggle(s.id)} />
+            {s.name} <small>({s.code} · {s.level})</small></label>)}</div>}
+    </article>
+    <h3 style={{ marginTop: 24 }}>ملخص الفرق</h3>
+    <div className="tableWrap"><table><thead><tr><th>البرنامج</th>{COHORTS.map(c => <th key={c}>{cohortLabel(c)}</th>)}</tr></thead>
+      <tbody>{PROGRAMS.map(p => <tr key={p}><td>{p}</td>
+        {COHORTS.map(c => <td key={c}>{db.cohortSubjects.filter(cs => cs.program === p && cs.cohort === c).length} مادة</td>)}</tr>)}</tbody></table></div>
+  </>;
+}
+
 function RegistrationRequestsAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m: string) => void }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const approve = async (req: RegistrationRequest) => {
@@ -630,12 +706,13 @@ function RegistrationRequestsAdmin({ db, actions, say }: { db: DB; actions: Acti
   };
   if (!db.registrationRequests.length) return <p className="empty">مفيش طلبات تسجيل معلقة. لما طالب يعمل حساب بنفسه هيظهر طلبه هنا للموافقة أو الرفض.</p>;
   return <>
-    <p className="muted">طلبات إنشاء حسابات الطلاب المعلقة ({db.registrationRequests.length}). الطالب مش بيقدر يدخل غير بعد موافقتك، والموافقة بتفعّل حسابه وتربطه بمواده المختارة.</p>
+    <p className="muted">طلبات إنشاء حسابات الطلاب المعلقة ({db.registrationRequests.length}). الطالب مش بيقدر يدخل غير بعد موافقتك، والموافقة بتفعّل حسابه وتظهر له مواد فرقته تلقائيًا.</p>
     <div className="tableWrap"><table>
-      <thead><tr><th>الطالب</th><th>البريد</th><th>البرنامج</th><th>المواد المطلوبة</th><th>تاريخ الطلب</th><th>القرار</th></tr></thead>
+      <thead><tr><th>الطالب</th><th>البريد</th><th>البرنامج والفرقة</th><th>مواد فرقته</th><th>تاريخ الطلب</th><th>القرار</th></tr></thead>
       <tbody>{db.registrationRequests.map(r => <tr key={r.id}>
-        <td><b>{r.name}</b></td><td dir="ltr">{r.email}</td><td>{r.program || 'غير محدد'}</td>
-        <td>{r.subjectIds.length ? r.subjectIds.map(id => db.subjects.find(s => s.id === id)?.name).filter(Boolean).join('، ') : '—'}</td>
+        <td><b>{r.name}</b></td><td dir="ltr">{r.email}</td><td>{r.program || 'غير محدد'} · {cohortLabel(r.cohort)}</td>
+        <td>{db.cohortSubjects.filter(cs => cs.program === r.program && cs.cohort === r.cohort)
+          .map(cs => db.subjects.find(s => s.id === cs.subjectId)?.name).filter(Boolean).join('، ') || 'لسه ما اتحددتش مواد للفرقة'}</td>
         <td>{r.createdAt || '—'}</td>
         <td><div className="reqActions">
           <button className="btn small" disabled={busyId === r.id} onClick={() => approve(r)}>موافقة وتفعيل الحساب</button>
@@ -667,12 +744,12 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
   const downloadTemplate = async () => {
     const XLSX = await import('xlsx');
     const rows = [
-      ['الاسم', 'الإيميل', 'الدور', 'كلمة السر', 'المواد'],
-      ['د. مثال للدكتور', 'doctor.example@ttu.edu.eg', 'دكتور', '', 'WOOD101, WOOD201'],
-      ['مثال للطالب', 'student.example@ttu.edu.eg', 'طالب', '', 'WOOD101, FOOD101'],
+      ['الاسم', 'الإيميل', 'الدور', 'الفرقة', 'كلمة السر', 'المواد'],
+      ['د. مثال للدكتور', 'doctor.example@ttu.edu.eg', 'دكتور', '', '', 'WOOD101, WOOD201'],
+      ['مثال للطالب', 'student.example@ttu.edu.eg', 'طالب', 'الأولى', '', 'FOOD101'],
     ];
     const sheet = XLSX.utils.aoa_to_sheet(rows);
-    sheet['!cols'] = [{ wch: 28 }, { wch: 38 }, { wch: 14 }, { wch: 18 }, { wch: 30 }];
+    sheet['!cols'] = [{ wch: 28 }, { wch: 38 }, { wch: 14 }, { wch: 14 }, { wch: 18 }, { wch: 30 }];
     const book = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(book, sheet, 'الحسابات');
     const out = XLSX.write(book, { bookType: 'xlsx', type: 'array' });
@@ -698,6 +775,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
         role: ['الدور', 'role', 'type', 'النوع'],
         password: ['كلمةالسر', 'كلمهالسر', 'password', 'pass'],
         subjects: ['المواد', 'أكوادالمواد', 'اكوادالمواد', 'subjects', 'codes', 'subjectcodes'],
+        cohort: ['الفرقة', 'الفرقه', 'cohort', 'year', 'السنة', 'السنه'],
       };
       const header = (raw[0] || []).map(norm);
       const col: Record<string, number> = {};
@@ -721,6 +799,9 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
           : ['طالب', 'student'].includes(roleRaw) ? 'student' as const : null;
         const passwordRaw = get('password').trim();
         const codes = [...new Set(get('subjects').split(/[,;|،]+/).map(c => cleanText(c, LIMITS.code).toUpperCase()).filter(Boolean))];
+        const cohortRaw = get('cohort').trim();
+        const cohortMap: Record<string, number> = { '1': 1, 'الأولى': 1, 'الاولى': 1, 'أولى': 1, '2': 2, 'الثانية': 2, 'الثانيه': 2, '3': 3, 'الثالثة': 3, 'الثالثه': 3, '4': 4, 'الرابعة': 4, 'الرابعه': 4 };
+        const cohort = cohortRaw ? cohortMap[cohortRaw] : undefined;
         const fail = (reason: string) => bad.push({ row: rowNo, email: email || '—', reason });
         if (!name) return fail('الاسم فاضي');
         if (!validEmail(email)) return fail('إيميل غير صالح');
@@ -728,11 +809,13 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
         if (seen.has(email)) return fail('إيميل مكرر داخل الشيت');
         seen.add(email);
         if (!role) return fail('الدور لازم يكون دكتور أو طالب');
+        if (cohortRaw && !cohort) return fail('الفرقة لازم تكون الأولى أو الثانية أو الثالثة أو الرابعة');
         if (passwordRaw && (passwordRaw.length < 8 || passwordRaw.length > LIMITS.password)) return fail('كلمة السر لازم من 8 إلى 128 حرفًا أو تترك فاضية');
         const unknown = codes.filter(c => !byCode.has(c));
         if (unknown.length) return fail(`أكواد مواد غير موجودة: ${unknown.join('، ')}`);
         ok.push({ row: rowNo, name, email, role, password: passwordRaw || generatePassword(), generated: !passwordRaw,
-          subjectCodes: codes, subjectIds: codes.map(c => byCode.get(c)!.id) });
+          subjectCodes: codes, subjectIds: codes.map(c => byCode.get(c)!.id),
+          cohort: role === 'student' ? (cohort || 1) : undefined });
       });
       setValid(ok); setErrors(bad);
       say(`اتقرأ الشيت: ${ok.length} صف سليم و${bad.length} خطأ`);
@@ -754,16 +837,16 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
 
   const downloadReport = () => {
     if (!done) return;
-    const rows = [['الاسم', 'الإيميل', 'الدور', 'كلمة السر', 'المواد', 'الحالة'],
-      ...done.map(r => [r.name, r.email, r.role === 'doctor' ? 'دكتور' : 'طالب', r.generated ? r.password : 'كما في الشيت', r.subjectCodes.join('، '), 'تم الإنشاء']),
-      ...errors.map(e => ['', e.email, '', '', '', `خطأ صف ${e.row}: ${e.reason}`])];
+    const rows = [['الاسم', 'الإيميل', 'الدور', 'الفرقة', 'كلمة السر', 'المواد', 'الحالة'],
+      ...done.map(r => [r.name, r.email, r.role === 'doctor' ? 'دكتور' : 'طالب', r.cohort ? cohortLabel(r.cohort) : '', r.generated ? r.password : 'كما في الشيت', r.subjectCodes.join('، '), 'تم الإنشاء']),
+      ...errors.map(e => ['', e.email, '', '', '', '', `خطأ صف ${e.row}: ${e.reason}`])];
     downloadFile('تقرير-إنشاء-حسابات-TTU.csv',
       new Blob(['\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\n')], { type: 'text/csv;charset=utf-8' }));
   };
 
   return <div className="formCard">
     <h3>إنشاء حسابات دفعة واحدة من Excel</h3>
-    <p className="muted">إنشاء الحسابات من هنا بواسطة المسؤول. ارفع شيت <b dir="ltr">.xlsx</b> أو <b dir="ltr">.csv</b> (حتى 2 ميجا و1000 صف) بأعمدة: الاسم، الإيميل، الدور (دكتور/طالب)، كلمة السر (اختيارية وتتولد تلقائيًا لو فاضية)، المواد (أكواد مفصولة بفاصلة مثل <span dir="ltr">WOOD101, FOOD101</span>). الحسابات بتتعمل على Supabase واحدًا ورا التاني، فالدفعات الكبيرة بتاخد وقتها.</p>
+    <p className="muted">إنشاء الحسابات من هنا بواسطة المسؤول. ارفع شيت <b dir="ltr">.xlsx</b> أو <b dir="ltr">.csv</b> (حتى 2 ميجا و1000 صف) بأعمدة: الاسم، الإيميل، الدور (دكتور/طالب)، الفرقة (للطلاب: الأولى/الثانية/الثالثة/الرابعة)، كلمة السر (اختيارية وتتولد تلقائيًا لو فاضية)، المواد (أكواد مفصولة بفاصلة — للدكتور مواده، وللطالب مواد إضافية شايلها فوق مواد فرقته). الحسابات بتتعمل على Supabase واحدًا ورا التاني، فالدفعات الكبيرة بتاخد وقتها.</p>
     <div className="actions" style={{ marginTop: 0 }}>
       <button className="btn ghost" onClick={downloadTemplate}>تنزيل قالب Excel جاهز</button>
       <label className="btn fileBtn">{busy ? 'جاري العمل…' : 'رفع شيت الحسابات'}
@@ -779,9 +862,9 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
         <span className={errors.length ? 'err' : 'ok'}>{errors.length ? `⚠️ ${errors.length} خطأ هيتخطى` : 'بدون أخطاء'}</span>
       </div>
       {valid.length > 0 && <div className="tableWrap"><table>
-        <thead><tr><th>صف</th><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>المواد</th><th>كلمة السر</th></tr></thead>
+        <thead><tr><th>صف</th><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>الفرقة</th><th>المواد</th><th>كلمة السر</th></tr></thead>
         <tbody>{valid.slice(0, 50).map(r => <tr key={r.row}><td>{r.row}</td><td>{r.name}</td><td dir="ltr">{r.email}</td>
-          <td>{r.role === 'doctor' ? 'دكتور' : 'طالب'}</td><td dir="ltr">{r.subjectCodes.join(', ') || '—'}</td>
+          <td>{r.role === 'doctor' ? 'دكتور' : 'طالب'}</td><td>{r.cohort ? cohortLabel(r.cohort) : '—'}</td><td dir="ltr">{r.subjectCodes.join(', ') || '—'}</td>
           <td>{r.generated ? 'هتتولد تلقائيًا' : 'من الشيت'}</td></tr>)}</tbody></table></div>}
       {valid.length > 50 && <p className="muted">المعاينة تعرض أول 50 صفًا، والإنشاء يشمل الكل.</p>}
       {errors.length > 0 && <div className="tableWrap"><table>
@@ -797,7 +880,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
 }
 
 function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actions; say: (m: string) => void; toggleEnroll: (user: User, subjectId: string) => void }) {
-  const [form, setForm] = useState({ name: '', email: '', password: '', role: 'doctor' as Role, program: PROGRAMS[0] });
+  const [form, setForm] = useState({ name: '', email: '', password: '', role: 'doctor' as Role, program: PROGRAMS[0], cohort: 1 });
   const [busy, setBusy] = useState(false);
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -806,7 +889,7 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
     if (!name || !validEmail(email) || form.password.length < 8 || form.password.length > LIMITS.password || !['doctor', 'student'].includes(form.role)) { say('راجع الاسم والبريد وكلمة سر لا تقل عن 8 أحرف'); return; }
     if (db.users.some(u => u.email === email) || db.registrationRequests.some(r => r.email === email)) { say('البريد مستخدم بالفعل أو له طلب قائم'); return; }
     setBusy(true);
-    const ok = await actions.createAccount({ name, email, password: form.password, role: form.role as 'doctor' | 'student', program: form.role === 'student' ? form.program : undefined });
+    const ok = await actions.createAccount({ name, email, password: form.password, role: form.role as 'doctor' | 'student', program: form.role === 'student' ? form.program : undefined, cohort: form.role === 'student' ? form.cohort : undefined });
     setBusy(false);
     if (ok) { setForm({ ...form, name: '', email: '', password: '' }); say('اتضاف الحساب واتفعّل'); }
   };
@@ -823,21 +906,41 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
         <label>الدور<select value={form.role} onChange={e => setForm({ ...form, role: e.target.value as Role })}>
           <option value="doctor">دكتور</option><option value="student">طالب</option></select></label>
         {form.role === 'student' && <label>البرنامج<select value={form.program} onChange={e => setForm({ ...form, program: e.target.value })}>{PROGRAMS.map(p => <option key={p}>{p}</option>)}</select></label>}
+        {form.role === 'student' && <label>الفرقة<select value={form.cohort} onChange={e => setForm({ ...form, cohort: Number(e.target.value) })}>{COHORTS.map(c => <option key={c} value={c}>{cohortLabel(c)}</option>)}</select></label>}
       </div><button className="btn" disabled={busy}>{busy ? 'جاري الإضافة…' : 'إضافة'}</button></form>
     {(['doctor', 'student'] as Role[]).map(role => <div key={role}>
       <h3>{role === 'doctor' ? 'الدكاترة' : 'الطلاب'}</h3>
       <div className="tableWrap"><table><thead><tr><th>الاسم</th><th>البريد</th><th>{role === 'doctor' ? 'مواده' : 'مواده المسجلة'}</th><th></th></tr></thead>
         <tbody>{db.users.filter(u => u.role === role).map(u => <tr key={u.id}>
-          <td>{u.name}{u.program ? <small> · {u.program}</small> : null}</td><td dir="ltr">{u.email}</td>
+          <td>{u.name}{u.program ? <small> · {u.program}{u.role === 'student' ? ` · ${cohortLabel(u.cohort)}` : ''}</small> : null}</td><td dir="ltr">{u.email}</td>
           <td>{u.subjectIds.length ? u.subjectIds.map(id => db.subjects.find(s => s.id === id)?.name).filter(Boolean).join('، ') : '—'}</td>
           <td><button className="mini danger" onClick={() => remove(u)}>حذف</button></td></tr>)}</tbody></table></div>
     </div>)}
-    <h3>تسجيل الطلاب في المواد</h3>
-    {db.users.filter(u => u.role === 'student').map(st => <article className="card" key={st.id} style={{ marginBottom: 14 }}>
-      <b>{st.name}</b> <span className="muted">· {st.program}</span>
-      <div className="checkGrid">{db.subjects.map(s => <label key={s.id} className="check">
-        <input type="checkbox" checked={st.subjectIds.includes(s.id)} onChange={() => toggleEnroll(st, s.id)} />{s.name}</label>)}</div>
-    </article>)}
+    <h3>فرقة كل طالب ومواده الإضافية</h3>
+    <p className="muted">مواد الفرقة بتظهر للطالب تلقائيًا من تبويب «الفرق وموادها». من هنا تقدر تغيّر فرقة الطالب، وتضيف له مواد إضافية شايلها من فرقة تانية فتظهر له مع مواد فرقته.</p>
+    {db.users.filter(u => u.role === 'student').map(st => {
+      const cohortIds = db.cohortSubjects
+        .filter(cs => cs.program === st.program && cs.cohort === st.cohort).map(cs => cs.subjectId);
+      const extraCandidates = db.subjects.filter(s => !cohortIds.includes(s.id));
+      return <article className="card" key={st.id} style={{ marginBottom: 14 }}>
+        <b>{st.name}</b> <span className="muted">· {st.program} · {cohortLabel(st.cohort)}</span>
+        <div className="formGrid" style={{ margin: '12px 0' }}>
+          <label>البرنامج<select value={st.program || PROGRAMS[0]}
+            onChange={async e => { if (await actions.setStudentCohort(st, e.target.value, st.cohort || 1)) say(`اتحدثت فرقة ${st.name}`); }}>
+            {PROGRAMS.map(p => <option key={p} value={p}>{p}</option>)}</select></label>
+          <label>الفرقة<select value={st.cohort || 1}
+            onChange={async e => { if (await actions.setStudentCohort(st, st.program || PROGRAMS[0], Number(e.target.value))) say(`اتحدثت فرقة ${st.name}`); }}>
+            {COHORTS.map(c => <option key={c} value={c}>{cohortLabel(c)}</option>)}</select></label>
+        </div>
+        <p className="muted">مواد فرقته: {cohortIds.length
+          ? cohortIds.map(id => db.subjects.find(s => s.id === id)?.name).filter(Boolean).join('، ')
+          : 'لسه ما اتحددتش — حددها من تبويب «الفرق وموادها»'}</p>
+        <p className="muted" style={{ marginBottom: 6 }}>مواد إضافية شايلها (علّم عليها):</p>
+        <div className="checkGrid">{extraCandidates.map(s => <label key={s.id} className="check">
+          <input type="checkbox" checked={st.extraSubjectIds.includes(s.id)} onChange={() => toggleEnroll(st, s.id)} />
+          {s.name} <small>({s.program} · {s.level})</small></label>)}</div>
+      </article>;
+    })}
   </>;
 }
 
@@ -1054,9 +1157,9 @@ function Student({ db, actions, me, say }: { db: DB; actions: Actions; me: User;
   const myAttempts = db.attempts.filter(a => a.studentId === me.id);
   return <main className="wrap dash">
     <h2>أهلًا {me.name}</h2><div className="rule" />
-    <p className="muted">{me.program}</p>
+    <p className="muted">{me.program} · {cohortLabel(me.cohort)}</p>
     {mySubjects.length === 0
-      ? <p className="empty">لسه ما اتسجلتش في مواد — تواصل مع مسؤول النظام.</p>
+      ? <p className="empty">لسه مواد فرقتك ما اتحددتش — تواصل مع مسؤول النظام.</p>
       : <>
         <div className="statRow">
           <Stat n={mySubjects.length} l="مادة مسجلة" />
