@@ -147,8 +147,17 @@ const cleanText = (value: unknown, max: number) => typeof value === 'string' ? v
 const validEmail = (value: string) => value.length <= LIMITS.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 const csvCell = (value: unknown) => {
   let text = String(value ?? '');
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`; // prevent spreadsheet formula injection
+  // prevent spreadsheet formula injection — بما فيها مسافات/تابات بادئة
+  // قبل =+-@ (الجداول بتتجاهلها وتنفّذ الصيغة) وBOM بادئ
+  if (/^[\s\uFEFF]*[=+\-@]/.test(text) || /^[\t\r]/.test(text)) text = `'${text}`;
   return `"${text.replace(/"/g, '""')}"`;
+};
+// تاريخ ISO بتوقيت Africa/Cairo (لا UTC — محاولة فجر مصر كانت بتتسجل
+// بتاريخ اليوم اللي قبله)
+const cairoDate = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? (iso || '').slice(0, 10)
+    : new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
 };
 
 export function detectVideo(rawUrl: string): { kind: Lecture['kind']; embed: string; canonical: string } {
@@ -200,6 +209,11 @@ async function fetchCatalog(): Promise<{ faculties: Faculty[]; programs: Program
     id: r.id, programId: r.program_id, name: r.name,
     cohortNumber: r.cohort_number ?? undefined, sortOrder: r.sort_order ?? 0,
   })));
+  // فهارس Map بدل find داخل كل صف (فلترة تربيعية مع كبر القوائم)
+  const programIndex = (programs: Program[]) => ({
+    byId: new Map(programs.map(p => [p.id, p])),
+    byName: new Map(programs.map(p => [normalizeText(p.name), p])),
+  });
   try {
     const [facultyRows, programRows, cohortRows, subjectRows] = await Promise.all([
       fetchAllRows((from, to) => supabase!.from('faculties').select('id, slot, name, description, sort_order').order('sort_order').order('slot').order('id').range(from, to)),
@@ -210,15 +224,17 @@ async function fetchCatalog(): Promise<{ faculties: Faculty[]; programs: Program
     const faculties: Faculty[] = sortFaculties(facultyRows.map((r: any) => ({
       id: r.id, slot: r.slot, name: r.name, description: r.description || '', sortOrder: r.sort_order ?? 0,
     })));
+    const facultyById = new Map(faculties.map(f => [f.id, f]));
     const programs: Program[] = sortPrograms(programRows.map((r: any) => ({
       id: r.id, name: r.name, facultyId: r.faculty_id || undefined,
-      facultyName: faculties.find(f => f.id === r.faculty_id)?.name || r.faculty_name || '',
+      facultyName: facultyById.get(r.faculty_id)?.name || r.faculty_name || '',
       description: r.description || '', sortOrder: r.sort_order ?? 0,
     })));
+    const progIdx = programIndex(programs);
     const subjects: Subject[] = subjectRows.map((r: any) => ({
       id: r.id, code: r.code, name: r.name, level: r.level,
-      programId: r.program_id || programs.find(p => normalizeText(p.name) === normalizeText(r.program))?.id,
-      program: programs.find(p => p.id === r.program_id)?.name || r.program || 'برنامج غير محدد',
+      programId: r.program_id || progIdx.byName.get(normalizeText(r.program))?.id,
+      program: progIdx.byId.get(r.program_id)?.name || r.program || 'برنامج غير محدد',
       cohortId: r.cohort_id || undefined,
     }));
     return { faculties, programs, cohorts: mapCohorts(cohortRows), subjects };
@@ -238,15 +254,17 @@ async function fetchCatalog(): Promise<{ faculties: Faculty[]; programs: Program
     const faculties: Faculty[] = facultyNames.map((name, i) => ({
       id: `legacy-faculty-${i + 1}`, slot: i + 1, name, description: '', sortOrder: i + 1,
     }));
+    const facultyByName = new Map(faculties.map(f => [normalizeText(f.name), f]));
     const programs: Program[] = sortPrograms(programRows.map((r: any) => ({
       id: r.id, name: r.name,
-      facultyId: faculties.find(f => normalizeText(f.name) === normalizeText(r.faculty_name))?.id,
+      facultyId: facultyByName.get(normalizeText(r.faculty_name))?.id,
       facultyName: r.faculty_name || '', description: r.description || '', sortOrder: r.sort_order ?? 0,
     })));
+    const progIdx = programIndex(programs);
     const subjects: Subject[] = subjectRows.map((r: any) => ({
       id: r.id, code: r.code, name: r.name, level: r.level,
-      programId: r.program_id || programs.find(p => normalizeText(p.name) === normalizeText(r.program))?.id,
-      program: programs.find(p => p.id === r.program_id)?.name || r.program || 'برنامج غير محدد',
+      programId: r.program_id || progIdx.byName.get(normalizeText(r.program))?.id,
+      program: progIdx.byId.get(r.program_id)?.name || r.program || 'برنامج غير محدد',
     }));
     return { faculties, programs, cohorts: mapCohorts(cohortRows), subjects };
   }
@@ -269,45 +287,78 @@ async function fetchDb(me: User): Promise<DB> {
       : fetchAllRows((from, to) => supabase!.from('quiz_questions').select('id, quiz_id, position, text, options, correct_index, points').order('quiz_id').order('position').order('id').range(from, to)),
   ]);
   const { faculties, programs, cohorts, subjects } = catalog;
+  // فهارس Map لتجميع المواد: كانت كل عملية بحث/فلترة داخل كل مستخدم
+  // (تربيعية مع عدد الطلاب × الروابط) — دلوقتي تجميع خطي مرة واحدة.
   const programById = new Map(programs.map(p => [p.id, p]));
+  const programByName = new Map(programs.map(p => [normalizeText(p.name), p]));
   const cohortById = new Map(cohorts.map(c => [c.id, c]));
+  const cohortByProgramNumber = new Map<string, Cohort>();
+  const cohortByProgramNameNumber = new Map<string, Cohort>();
+  for (const c of cohorts) {
+    if (c.cohortNumber == null) continue;
+    const byProgram = `${c.programId}|${c.cohortNumber}`;
+    if (!cohortByProgramNumber.has(byProgram)) cohortByProgramNumber.set(byProgram, c);
+    const byName = `${normalizeText(programById.get(c.programId)?.name)}|${c.cohortNumber}`;
+    if (!cohortByProgramNameNumber.has(byName)) cohortByProgramNameNumber.set(byName, c);
+  }
   const cohortSubjects: CohortSubject[] = cohortSubjectRows
     .map((r: any) => ({
       cohortId: r.cohort_id || undefined,
       programId: cohortById.get(r.cohort_id)?.programId
-        || programs.find(p => normalizeText(p.name) === normalizeText(r.program))?.id,
+        || programByName.get(normalizeText(r.program))?.id,
       program: r.program || undefined, cohort: r.cohort ?? undefined, subjectId: r.subject_id,
     }));
-  const extraIdsOf = (userId: string) =>
-    studentSubjectRows.filter((r: any) => r.student_id === userId).map((r: any) => r.subject_id);
+  const groupIds = (rows: any[], key: string) => {
+    const map = new Map<string, string[]>();
+    for (const r of rows) {
+      const list = map.get(r[key]) || [];
+      list.push(r.subject_id);
+      map.set(r[key], list);
+    }
+    return map;
+  };
+  const extraByStudent = groupIds(studentSubjectRows, 'student_id');
+  const subjectsByDoctor = groupIds(doctorSubjectRows, 'doctor_id');
+  const defaultsByCohortId = new Map<string, string[]>();
+  const legacyDefaultsByName = new Map<string, string[]>(); // بلا cohort_id: برنامج مطبّع|رقم
+  const legacyDefaultsExact = new Map<string, string[]>(); // بلا cohort_id: اسم حرفي|رقم
+  for (const cs of cohortSubjects) {
+    const push = (map: Map<string, string[]>, k: string) => {
+      const list = map.get(k) || []; list.push(cs.subjectId); map.set(k, list);
+    };
+    if (cs.cohortId) push(defaultsByCohortId, cs.cohortId);
+    else {
+      push(legacyDefaultsByName, `${normalizeText(cs.program)}|${cs.cohort}`);
+      push(legacyDefaultsExact, `${cs.program}|${cs.cohort}`);
+    }
+  }
+  const extraIdsOf = (userId: string) => extraByStudent.get(userId) || [];
   const effectiveCohortOf = (p: any) => cohortById.get(p.cohort_id)
-    || cohorts.find(c => c.cohortNumber != null && c.cohortNumber === p.cohort
-      && (p.program_id ? c.programId === p.program_id
-        : normalizeText(programById.get(c.programId)?.name) === normalizeText(p.program)));
+    || (p.cohort == null ? undefined
+      : p.program_id
+        ? cohortByProgramNumber.get(`${p.program_id}|${p.cohort}`)
+        : cohortByProgramNameNumber.get(`${normalizeText(p.program)}|${p.cohort}`));
   // مواد الطالب الفعلية = (مواد فرقته − المستبعدة) ∪ مواده الإضافية
-  const subjectIdsOf = (p: any) => p.role === 'doctor'
-    ? doctorSubjectRows.filter((r: any) => r.doctor_id === p.id).map((r: any) => r.subject_id)
-    : p.role === 'student'
-      ? [...new Set([
-          ...cohortSubjects
-            .filter(cs => {
-              const eff = effectiveCohortOf(p);
-              const inCohort = eff
-                ? cs.cohortId === eff.id
-                  || (!cs.cohortId && cs.cohort === eff.cohortNumber
-                    && normalizeText(cs.program) === normalizeText(programById.get(eff.programId)?.name))
-                : !cs.cohortId && cs.program === p.program && cs.cohort === p.cohort;
-              return inCohort && !(p.excluded_subject_ids || []).includes(cs.subjectId);
-            })
-            .map(cs => cs.subjectId),
-          ...extraIdsOf(p.id),
-        ])]
-      : [];
+  const subjectIdsOf = (p: any) => {
+    if (p.role === 'doctor') return subjectsByDoctor.get(p.id) || [];
+    if (p.role !== 'student') return [];
+    const eff = effectiveCohortOf(p);
+    const defaults = eff
+      ? [...(defaultsByCohortId.get(eff.id) || []),
+         ...(legacyDefaultsByName.get(
+           `${normalizeText(programById.get(eff.programId)?.name)}|${eff.cohortNumber}`) || [])]
+      : legacyDefaultsExact.get(`${p.program}|${p.cohort}`) || [];
+    const excluded = new Set<string>(p.excluded_subject_ids || []);
+    return [...new Set([
+      ...defaults.filter(id => !excluded.has(id)),
+      ...extraIdsOf(p.id),
+    ])];
+  };
   const displayOf = (p: any) => {
     const cohort = effectiveCohortOf(p);
     const program = programById.get(p.program_id) || (cohort ? programById.get(cohort.programId) : undefined);
     return {
-      programId: p.program_id || cohort?.programId || programs.find(x => normalizeText(x.name) === normalizeText(p.program))?.id,
+      programId: p.program_id || cohort?.programId || programByName.get(normalizeText(p.program))?.id,
       cohortId: cohort?.id || p.cohort_id || undefined,
       program: program?.name || p.program || undefined,
       cohort: cohort?.cohortNumber ?? p.cohort ?? undefined,
@@ -339,7 +390,7 @@ async function fetchDb(me: User): Promise<DB> {
       questionCount: q.question_count ?? (questionsByQuiz.get(q.id)?.length || 0),
       totalPoints: q.total_points ?? (questionsByQuiz.get(q.id) || []).reduce((a: number, x: Question) => a + x.points, 0),
     })),
-    attempts: attemptRows.map((a: any) => ({ id: a.id, quizId: a.quiz_id, studentId: a.student_id, answers: a.answers || [], score: a.score, total: a.total, at: (a.created_at || '').slice(0, 10) })),
+    attempts: attemptRows.map((a: any) => ({ id: a.id, quizId: a.quiz_id, studentId: a.student_id, answers: a.answers || [], score: a.score, total: a.total, at: cairoDate(a.created_at || '') })),
     registrationRequests, rejectedRequests,
   };
 }
@@ -356,7 +407,25 @@ function RealApp() {
   const [profile, setProfile] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
   const [view, setView] = useState<'home' | 'login' | 'dash'>('home');
-  const [passwordRecovery, setPasswordRecovery] = useState(false);
+  // علامة استرجاع تعيش في sessionStorage: تحديث الصفحة أثناء الاسترجاع
+  // (بعد ما Supabase استهلك رابط البريد ومسح الـhash) لا يحرم الحساب —
+  // خصوصًا pending/rejected — من شاشة تعيين كلمة سر جديدة.
+  const [passwordRecovery, setPasswordRecoveryState] = useState(() => {
+    try {
+      if (/type=recovery/.test(window.location.hash + window.location.search)) {
+        sessionStorage.setItem('ttu-password-recovery', '1');
+        return true;
+      }
+      return sessionStorage.getItem('ttu-password-recovery') === '1';
+    } catch { return false; }
+  });
+  const setPasswordRecovery = useCallback((on: boolean) => {
+    setPasswordRecoveryState(on);
+    try {
+      if (on) sessionStorage.setItem('ttu-password-recovery', '1');
+      else sessionStorage.removeItem('ttu-password-recovery');
+    } catch { /* التخزين المحلي غير متاح — الحالة في الذاكرة تكفي */ }
+  }, []);
   const [catalogLoading, setCatalogLoading] = useState(isSupabaseConfigured);
   const [catalogError, setCatalogError] = useState('');
   const [toast, setToast] = useState('');
@@ -388,7 +457,7 @@ function RealApp() {
       }
     });
     return () => sub.subscription.unsubscribe();
-  }, [say]);
+  }, [say, setPasswordRecovery]);
 
   // تحديث البيانات بعد أي عملية: فشله لا يكسر العملية ولا يعلّق الأزرار —
   // نعرض رسالة ونبقي البيانات الحالية، والعملية نفسها تكون نجحت أصلًا.
@@ -432,8 +501,22 @@ function RealApp() {
 
   const logout = async () => {
     setPasswordRecovery(false);
-    await supabase?.auth.signOut();
-    setProfile(null); setDb(d => ({ ...emptyDb, faculties: d.faculties, programs: d.programs, cohorts: d.cohorts, subjects: d.subjects })); setView('home');
+    // فشل signOut (شبكة/سيرفر) لا يعلّق الواجهة في حالة دخول: نجرب
+    // الخروج المحلي كاحتياط، ونصفّر الحالة دائمًا في finally.
+    let signOutFailed = false;
+    try {
+      const { error } = await supabase?.auth.signOut() ?? { error: null };
+      if (error) throw error;
+    } catch {
+      try { await supabase?.auth.signOut({ scope: 'local' }); }
+      catch { signOutFailed = true; }
+    } finally {
+      setAuthUserId(null);
+      setProfile(null);
+      setDb(d => ({ ...emptyDb, faculties: d.faculties, programs: d.programs, cohorts: d.cohorts, subjects: d.subjects }));
+      setView('home');
+    }
+    if (signOutFailed) say('اتقفلت الجلسة من المتصفح ده، لكن تعذر تأكيد الخروج من السيرفر — لو رجعت لقيت نفسك داخل، حدّث الصفحة وسجّل خروج تاني');
   };
 
   const fail = (e: any) => { say('حصل خطأ: ' + (e?.message || e)); return false; };
@@ -530,8 +613,14 @@ function RealApp() {
         say(`المادة «${subject.name}» مربوطة بـ${cohortNameOf(db, subject.cohortId)} أصلًا — انقلها من تبويب «المواد» لو عايز تغيّر فرقتها`);
         return false;
       }
+      // كل مادة لازم لها فرقة: شيل العلامة لا يصفّر فرقتها — النقل
+      // لفرقة تانية من تبويب «المواد»، أو حذف المادة نفسها.
+      if (has) {
+        say(`المادة «${subject?.name || ''}» لازم تفضل مربوطة بفرقة — انقلها لفرقة تانية من تبويب «المواد» أو احذف المادة نفسها`);
+        return false;
+      }
       const { error } = await supabase.rpc('set_subject_cohort', {
-        p_subject_id: subjectId, p_cohort_id: has ? null : cohortId,
+        p_subject_id: subjectId, p_cohort_id: cohortId,
       });
       if (error) return facultiesMigrationMissing(error) ? failFacultiesMigration() : fail(error);
       await refresh(); return true;
@@ -638,8 +727,9 @@ function RealApp() {
     },
     deleteProgram: async (id) => {
       if (!supabase) return false;
-      const { error } = await supabase.from('programs').delete().eq('id', id);
+      const { error, count } = await supabase.from('programs').delete({ count: 'exact' }).eq('id', id);
       if (error) return fail(error);
+      if (!count) { say('البرنامج لم يعد موجودًا أو لا صلاحية لحذفه — لم يُحذف أي شيء، حدّث الصفحة'); await refresh(); return false; }
       await refresh(); return true;
     },
     addCohort: async (input) => {
@@ -662,8 +752,9 @@ function RealApp() {
     },
     deleteCohort: async (id) => {
       if (!supabase) return false;
-      const { error } = await supabase.from('cohorts').delete().eq('id', id);
+      const { error, count } = await supabase.from('cohorts').delete({ count: 'exact' }).eq('id', id);
       if (error) return fail(error);
+      if (!count) { say('الفرقة لم يعد موجودًا أو لا صلاحية لحذفه — لم يُحذف أي شيء، حدّث الصفحة'); await refresh(); return false; }
       await refresh(); return true;
     },
     addSubject: async (input) => {
@@ -727,7 +818,7 @@ function RealApp() {
     },
     doctorSubjectStudents: async (subjectId) => {
       if (!supabase) throw new Error('إعدادات Supabase ناقصة');
-      const { data, error } = await supabase.rpc('doctor_subject_students', { p_subject_id: subjectId });
+      const { data, error } = await supabase.rpc('doctor_subject_students', { p_subject_id: subjectId }).range(0, 1999); // حد صريح (نفس LIMIT في الـRPC)
       if (error) throw new Error(facultiesMigrationMissing(error)
         ? 'قائمة طلاب المادة تحتاج تشغيل supabase/migration-faculties.sql في Supabase الأول'
         : error.message);
@@ -759,8 +850,9 @@ function RealApp() {
     },
     deleteLecture: async (id) => {
       if (!supabase) return false;
-      const { error } = await supabase.from('lectures').delete().eq('id', id);
+      const { error, count } = await supabase.from('lectures').delete({ count: 'exact' }).eq('id', id);
       if (error) return fail(error);
+      if (!count) { say('المحاضرة لم يعد موجودًا أو لا صلاحية لحذفه — لم يُحذف أي شيء، حدّث الصفحة'); await refresh(); return false; }
       await refresh(); return true;
     },
     createQuiz: async (input) => {
@@ -774,8 +866,9 @@ function RealApp() {
     },
     deleteQuiz: async (id) => {
       if (!supabase) return false;
-      const { error } = await supabase.from('quizzes').delete().eq('id', id);
+      const { error, count } = await supabase.from('quizzes').delete({ count: 'exact' }).eq('id', id);
       if (error) return fail(error);
+      if (!count) { say('الكويز لم يعد موجودًا أو لا صلاحية لحذفه — لم يُحذف أي شيء، حدّث الصفحة'); await refresh(); return false; }
       await refresh(); return true;
     },
     getMyQuizResult: async (quizId) => {
@@ -860,7 +953,7 @@ function SiteFooter() {
     <div className="brand light"><img src="/ttu-emblem.png" alt="" /><span><b>جامعة طيبة التكنولوجية</b><small>THEBES TECHNOLOGICAL UNIVERSITY</small></span></div>
     <p>منطقة الجامعات — مدينة طيبة الجديدة، محافظة الأقصر، مصر</p>
     <p className="note">بوابة تعلم غير رسمية لأغراض العرض والتطوير، ولا تمثل الموقع الرسمي للجامعة.</p>
-    <p className="creditLine">معمولة بواسطة <a href="https://www.linkedin.com/in/abdelrahman-%D9%90mustafa/" target="_blank" rel="noreferrer">عبدالرحمن مصطفى عبدالرازق</a></p>
+    <p className="creditLine">Created by <a href="https://www.linkedin.com/in/abdelrahman-%D9%90mustafa/" target="_blank" rel="noreferrer">Abdelrahman</a></p>
   </div></footer>;
 }
 
@@ -1138,10 +1231,9 @@ function Login({ say, faculties, programs, cohorts, subjects, catalogLoading, ca
     }
     let cancelled = false;
     setSubjectsLoading(true); setSubjectsErr('');
-    supabase.rpc('get_cohort_subject_ids', { p_cohort_id: reg.cohortId })
+    Promise.resolve(supabase.rpc('get_cohort_subject_ids', { p_cohort_id: reg.cohortId }))
       .then(({ data, error }) => {
         if (cancelled) return;
-        setSubjectsLoading(false);
         if (error) {
           setDefaultSubjectIds([]); setSelectedSubjectIds([]);
           setSubjectsErr('تعذر تحميل مواد فرقتك الافتراضية — جرّب تاني');
@@ -1151,7 +1243,13 @@ function Login({ say, faculties, programs, cohorts, subjects, catalogLoading, ca
           (typeof r === 'string' ? r : r.subject_id || r.get_cohort_subject_ids) as string).filter(Boolean);
         setDefaultSubjectIds(ids);
         setSelectedSubjectIds(ids); // الافتراضية معلّمة، والطالب يزود أو يشيل
-      });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDefaultSubjectIds([]); setSelectedSubjectIds([]);
+        setSubjectsErr('تعذر تحميل مواد فرقتك الافتراضية — جرّب تاني');
+      })
+      .finally(() => { if (!cancelled) setSubjectsLoading(false); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reg.cohortId, selectedCohort?.id, subjectsNonce]);
@@ -1181,9 +1279,9 @@ function Login({ say, faculties, programs, cohorts, subjects, catalogLoading, ca
     catch (e: any) { error = e; }
     finally { setBusy(false); resetCaptcha(); }
     if (error) {
-      setErr(/email not confirmed/i.test(error.message)
-        ? 'حسابك لسه ما اتأكدش من البريد — افتح رسالة التأكيد اللي وصلتك الأول'
-        : 'بيانات الدخول غير صحيحة');
+      // رسالة عامة واحدة لكل أخطاء الدخول (بما فيها email not
+      // confirmed) عشان ما تكشفش وجود الحساب من عدمه.
+      setErr('بيانات الدخول غير صحيحة');
       return;
     }
     onAuthed();
@@ -1241,6 +1339,9 @@ function Login({ say, faculties, programs, cohorts, subjects, catalogLoading, ca
     if (!attemptGate('ttu-register-attempts', 5, 60 * 60 * 1000)) { setRegErr('طلبات تسجيل كتير من المتصفح ده — استنى شوية وحاول تاني'); return; }
     setBusy(true); setRegErr('');
     let data: any = null; let error: any = null;
+    // finally تحت بيصفّر busy ويعيد رسم CAPTCHA مهما حصل استثناء في
+    // أي خطوة، فالزر ما يعلّقش على «جاري إرسال الطلب…» أبدًا.
+    try {
     try {
       ({ data, error } = await supabase!.auth.signUp({
       email: regEmail,
@@ -1253,7 +1354,6 @@ function Login({ say, faculties, programs, cohorts, subjects, catalogLoading, ca
       } },
       }));
     } catch (e: any) { error = e; }
-    resetCaptcha();
     // تجربة واحدة متطابقة للبريد الجديد والمسجل أصلًا: نفس شاشة النجاح
     // العامة ونفس التنبيه وتصفير النموذج، فلا نكشف هل البريد عندنا أم لا.
     // (مع إيقاف Confirm email، Supabase بيرجع خطأ «already registered»
@@ -1285,6 +1385,7 @@ function Login({ say, faculties, programs, cohorts, subjects, catalogLoading, ca
     // الحساب اتعمل بحالة pending؛ اقفل أي جلسة تلقائية عشان ما يدخلش قبل الموافقة.
     try { if (data.session) await supabase!.auth.signOut(); } catch { /* الطلب وصل أصلًا */ }
     finishRegistration();
+    } finally { setBusy(false); resetCaptcha(); }
   };
 
   return <main className="wrap loginWrap">
@@ -1539,12 +1640,16 @@ function ProgramsAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m
   const [confirm, setConfirm] = useState<{ kind: 'program' | 'cohort'; id: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // الأعداد تشمل الطلبات المرفوضة كمان: حساباتها لسه موجودة وبريدها
+  // محجوز، فحذف البرنامج/الفرقة لازم يتحسب عليها (DB بتمنع أصلًا).
   const studentsOfProgram = (programId: string) =>
     db.users.filter(u => u.role === 'student' && u.programId === programId).length
-    + db.registrationRequests.filter(r => r.programId === programId).length;
+    + db.registrationRequests.filter(r => r.programId === programId).length
+    + db.rejectedRequests.filter(r => r.programId === programId).length;
   const studentsOfCohort = (cohortId: string) =>
     db.users.filter(u => u.role === 'student' && u.cohortId === cohortId).length
-    + db.registrationRequests.filter(r => r.cohortId === cohortId).length;
+    + db.registrationRequests.filter(r => r.cohortId === cohortId).length
+    + db.rejectedRequests.filter(r => r.cohortId === cohortId).length;
   const defaultsOfCohort = (cohortId: string) => db.cohortSubjects.filter(cs => cs.cohortId === cohortId).length;
   const programCounts = (program: Program): [string, number][] => [
     ['فرق', db.cohorts.filter(c => c.programId === program.id).length],
@@ -1751,7 +1856,7 @@ function ProgramsAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m
             </React.Fragment>))}</tbody></table></div>}
 
     <h3>مواد كل فرقة الافتراضية</h3>
-    <p className="muted">اختر الكلية وبعدين البرنامج وبعدين فرقة من فرقه وعلّم على موادها. كل مادة لفرقة واحدة فقط: المادة المربوطة بفرقة تانية ظاهرة معلّمة بفرقتها ومقفولة هنا (انقلها من تبويب «المواد» لو عايز تغيّر فرقتها)، والمادة اللي لسه بلا فرقة علّم عليها فتبقى مادة الفرقة دي، وشيل العلامة عن مادة الفرقة فتبقى بلا فرقة لحد ما تحددها. دي المواد اللي بتظهر معلّمة للطالب الجديد عند التسجيل ويقدر يزود أو يشيل منها قبل إرسال طلبه، وأي تعديل هنا ينعكس على طلاب الفرقة (ما عدا مادة طالب استبعدها).</p>
+    <p className="muted">اختر الكلية وبعدين البرنامج وبعدين فرقة من فرقه وعلّم على موادها. كل مادة لفرقة واحدة فقط: المادة المربوطة بفرقة تانية ظاهرة معلّمة بفرقتها ومقفولة هنا (انقلها من تبويب «المواد» لو عايز تغيّر فرقتها)، والمادة القديمة اللي لسه بلا فرقة علّم عليها فتبقى مادة الفرقة دي، لكن مادة الفرقة نفسها ما ينفعش تشيل علامتها وتبقى بلا فرقة — كل مادة لازم لها فرقة، فنقلها لفرقة تانية من تبويب «المواد» أو احذف المادة نفسها. دي المواد اللي بتظهر معلّمة للطالب الجديد عند التسجيل ويقدر يزود أو يشيل منها قبل إرسال طلبه، وأي تعديل هنا ينعكس على طلاب الفرقة (ما عدا مادة طالب استبعدها).</p>
     <div className="formGrid" style={{ marginBottom: 18 }}>
       <label>الكلية<select value={defaultsFacultyId}
         onChange={e => { setDefaultsFacultyId(e.target.value); setDefaultsProgramId(''); setDefaultsCohortId(''); }}>
@@ -1811,6 +1916,7 @@ function ProgramsAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m
 
 function RegistrationRequestsAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m: string) => void }) {
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const run = async (req: RegistrationRequest, fn: () => Promise<boolean>, doneMsg: string) => {
     setBusyId(req.id);
     try { if (await fn()) say(doneMsg); }
@@ -1819,13 +1925,24 @@ function RegistrationRequestsAdmin({ db, actions, say }: { db: DB; actions: Acti
   const approve = (req: RegistrationRequest) => run(req, () => actions.approveRequest(req), `اتوافق على طلب ${req.name} واتفعّل حسابه`);
   const reject = (req: RegistrationRequest) => run(req, () => actions.rejectRequest(req), `اترفض طلب ${req.name} — هيفضل ظاهر تحت في المرفوضة لإعادة النظر`);
   const restore = (req: RegistrationRequest) => run(req, () => actions.restoreRequest(req), `رجع طلب ${req.name} للمعلقة لإعادة النظر`);
+  // حذف الطلب نهائيًا (معلق أو مرفوض) عبر admin_delete_user: بيحذف
+  // حساب الدخول نفسه فيتحرر البريد لإعادة التسجيل.
+  const remove = async (req: RegistrationRequest) => {
+    setBusyId(req.id);
+    try {
+      if (await actions.deleteUser(req.id)) {
+        setConfirmDeleteId(null);
+        say(`اتحذف طلب ${req.name} وحساب دخوله — البريد بقى متاحًا للتسجيل من جديد`);
+      }
+    } finally { setBusyId(null); }
+  };
   const requestRow = (r: RegistrationRequest, rejected: boolean) => {
         const defaults = db.cohortSubjects.filter(cs => r.cohortId ? cs.cohortId === r.cohortId : (!cs.cohortId && cs.program === r.program && cs.cohort === r.cohort)).map(cs => cs.subjectId);
         const chosen = r.subjectIds.length ? r.subjectIds : defaults;
         const nameOf = (id: string) => db.subjects.find(s => s.id === id)?.name;
         const added = chosen.filter(id => !defaults.includes(id)).map(nameOf).filter(Boolean);
         const removed = defaults.filter(id => !chosen.includes(id)).map(nameOf).filter(Boolean);
-        return <tr key={r.id}>
+        return <React.Fragment key={r.id}><tr>
         <td><b>{r.name}</b></td><td dir="ltr">{r.email}</td>
         <td>{facultyNameOf(db, db.programs.find(p => p.id === r.programId)) || 'كلية غير محددة'} · {r.program || 'غير محدد'} · {r.cohortName || cohortLabel(r.cohort)}</td>
         <td>{chosen.map(nameOf).filter(Boolean).join('، ') || 'لسه ما اتحددتش مواد للفرقة'}
@@ -1838,7 +1955,21 @@ function RegistrationRequestsAdmin({ db, actions, say }: { db: DB; actions: Acti
           {rejected
             ? <button className="mini" disabled={busyId === r.id} onClick={() => restore(r)}>إرجاع للمعلقة</button>
             : <button className="mini danger" disabled={busyId === r.id} onClick={() => reject(r)}>رفض</button>}
-        </div></td></tr>;
+          <button className="mini danger" disabled={busyId === r.id} onClick={() => setConfirmDeleteId(r.id)}>حذف الطلب</button>
+        </div></td></tr>
+        {confirmDeleteId === r.id &&
+          <tr className="expandedRow"><td colSpan={6}>
+            <div className="confirmBox" role="alertdialog" aria-label={`حذف طلب ${r.name}`}>
+              <p><b>حذف طلب «{r.name}» ({rejected ? 'المرفوض' : 'المعلق'}) نهائيًا؟</b></p>
+              <p className="err">هيتحذف الطلب وحساب دخوله نفسه (<span dir="ltr">{r.email}</span>)، والبريد هيبقى متاحًا للتسجيل من جديد. الحذف نهائي ومش هيتراجع عنه.</p>
+              <div className="rowActions">
+                <button className="mini danger" disabled={busyId === r.id} onClick={() => remove(r)}>
+                  {busyId === r.id ? 'جاري الحذف…' : 'تأكيد حذف الطلب وحساب الدخول'}</button>
+                <button className="mini" disabled={busyId === r.id} onClick={() => setConfirmDeleteId(null)}>إلغاء</button>
+              </div>
+            </div>
+          </td></tr>}
+        </React.Fragment>;
   };
   const head = <thead><tr><th>الطالب</th><th>البريد</th><th>الكلية والبرنامج والفرقة</th><th>المواد النهائية اللي اختارها</th><th>تاريخ الطلب</th><th>القرار</th></tr></thead>;
   return <>
@@ -1854,7 +1985,7 @@ function RegistrationRequestsAdmin({ db, actions, say }: { db: DB; actions: Acti
     {!db.rejectedRequests.length
       ? <p className="empty">مفيش طلبات مرفوضة.</p>
       : <>
-    <p className="muted">المرفوضة ما بتختفيش: تقدر تقبلها بعد إعادة النظر أو ترجعها للمعلقة.</p>
+    <p className="muted">المرفوضة ما بتختفيش: تقدر تقبلها بعد إعادة النظر أو ترجعها للمعلقة، أو تحذف الطلب نهائيًا فيتحرر بريده. نفس زر الحذف موجود للمعلقة.</p>
     <div className="tableWrap"><table>{head}
       <tbody>{db.rejectedRequests.map(r => requestRow(r, true))}</tbody></table></div>
     </>}
@@ -1904,7 +2035,11 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
   const [partial, setPartial] = useState<(ImportRow & { note: string })[]>([]);
   const [uncertain, setUncertain] = useState<(ImportRow & { note: string })[]>([]);
 
+  const [templateBusy, setTemplateBusy] = useState(false);
   const downloadTemplate = async () => {
+    if (templateBusy) return;
+    setTemplateBusy(true);
+    try {
     const { default: writeExcelFile } = await import('write-excel-file/browser');
     const exampleProgram = sortPrograms(db.programs)[0];
     const exampleCohort = exampleProgram ? cohortsOf(db.cohorts, exampleProgram.id)[0] : undefined;
@@ -1921,6 +2056,9 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
       { columns: [{ width: 28 }, { width: 38 }, { width: 14 }, { width: 34 }, { width: 16 }, { width: 18 }, { width: 30 }] },
     ).toBlob();
     downloadFile('قالب-حسابات-TTU.xlsx', blob);
+    } catch (e: any) {
+      say('تعذر تجهيز قالب Excel: ' + (e?.message || e));
+    } finally { setTemplateBusy(false); }
   };
 
   const parseFile = async (file: File) => {
@@ -1954,6 +2092,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
       const existing = new Set([
         ...db.users.map(u => u.email.toLowerCase()),
         ...db.registrationRequests.map(r => r.email.toLowerCase()),
+        ...db.rejectedRequests.map(r => r.email.toLowerCase()),
       ]);
       const seen = new Set<string>();
       const byCode = new Map<string, Subject>(db.subjects.map(s => [s.code.toUpperCase(), s]));
@@ -2076,7 +2215,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
     <h3>إنشاء حسابات دفعة واحدة من Excel</h3>
     <p className="muted">إنشاء الحسابات من هنا بواسطة المسؤول. ارفع شيت <b dir="ltr">.xlsx</b> أو <b dir="ltr">.csv</b> (حتى 2 ميجا و1000 صف) بأعمدة: الاسم، الإيميل، الدور (دكتور/طالب)، <b>البرنامج</b> (للطالب: اسم البرنامج كما في المنصة، أو سيبه فاضي وهنستنتجه لو كل أكواد مواده من برنامج واحد)، <b>الفرقة</b> (للطالب: اسم الفرقة الدقيق أو «الفرقة الأولى» أو «الأولى» أو رقمها 1/١)، كلمة السر (اختيارية وتتولد تلقائيًا لو فاضية)، المواد (أكواد مفصولة بفاصلة — للدكتور مواده، وللطالب مواد إضافية شايلها فوق مواد فرقته). الدكتور لا يحتاج برنامج ولا فرقة. الحسابات بتتعمل على Supabase واحدًا ورا التاني، فالدفعات الكبيرة بتاخد وقتها.</p>
     <div className="actions" style={{ marginTop: 0 }}>
-      <button className="btn ghost" onClick={downloadTemplate}>تنزيل قالب Excel جاهز</button>
+      <button className="btn ghost" disabled={templateBusy} onClick={downloadTemplate}>{templateBusy ? 'جاري تجهيز القالب…' : 'تنزيل قالب Excel جاهز'}</button>
       <label className="btn fileBtn">{busy ? 'جاري العمل…' : 'رفع شيت الحسابات'}
         <input type="file" accept=".xlsx,.csv" hidden disabled={busy}
           onChange={e => { const f = e.target.files?.[0]; if (f) parseFile(f); e.target.value = ''; }} />
@@ -2144,7 +2283,14 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
   const students = db.users.filter(u => u.role === 'student');
   const visibleDoctors = doctors.filter(u => matchesSearch(u, doctorSearch));
   const filterPrograms = filterFacultyId ? programsOfFaculty(db.programs, filterFacultyId) : sortPrograms(db.programs);
-  const filterCohorts = filterProgramId ? cohortsOf(db.cohorts, filterProgramId) : sortCohorts(db.cohorts);
+  // فلتر الفرقة مقيد بالبرنامج المختار، أو ببرامج الكلية المختارة لو
+  // لسه مفيش برنامج — مش كل فرق المنصة.
+  const filterCohorts = filterProgramId
+    ? cohortsOf(db.cohorts, filterProgramId)
+    : filterFacultyId
+      ? sortCohorts(db.cohorts.filter(c =>
+          db.programs.find(pr => pr.id === c.programId)?.facultyId === filterFacultyId))
+      : sortCohorts(db.cohorts);
   const visibleStudents = students.filter(u =>
     matchesSearch(u, studentSearch)
     && (!filterFacultyId || db.programs.find(pr => pr.id === u.programId)?.facultyId === filterFacultyId)
@@ -2165,7 +2311,7 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
       if (!program) { say('اختر برنامج الطالب من برامج كليته صراحة — مفيش برنامج افتراضي'); return; }
       if (!cohort) { say(`اختر فرقة الطالب من فرق «${program.name}» صراحة — مفيش فرقة افتراضية`); return; }
     }
-    if (db.users.some(u => u.email === email) || db.registrationRequests.some(r => r.email === email)) { say('البريد مستخدم بالفعل أو له طلب قائم'); return; }
+    if (db.users.some(u => u.email === email) || db.registrationRequests.some(r => r.email === email) || db.rejectedRequests.some(r => r.email === email)) { say('البريد مستخدم بالفعل أو له طلب قائم (معلق أو مرفوض) — احذف الطلب من تبويب «طلبات التسجيل» لو عايز تحرر البريد'); return; }
     setBusy(true);
     let ok = false;
     try {
@@ -2220,6 +2366,9 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
 
   const deleteConfirmRow = (u: User, colSpan: number) => {
     const attemptCount = u.role === 'student' ? db.attempts.filter(a => a.studentId === u.id).length : 0;
+    // محاضرات/كويزات الدكتور لا تُحذف معاه: تبقى يتيمة «بدون دكتور»
+    const orphanLectures = u.role === 'doctor' ? db.lectures.filter(l => l.doctorId === u.id).length : 0;
+    const orphanQuizzes = u.role === 'doctor' ? db.quizzes.filter(q => q.doctorId === u.id).length : 0;
     return confirmDeleteUserId === u.id && (
     <tr className="expandedRow"><td colSpan={colSpan}>
       <div className="confirmBox" role="alertdialog" aria-label={`حذف حساب ${u.name}`}>
@@ -2229,8 +2378,10 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
           {u.role === 'student' && <li>البرنامج والفرقة: <b>{u.program || 'غير محدد'} · {u.cohortName || 'فرقة غير محددة'}</b></li>}
           <li>مواد مرتبطة: <b>{u.subjectIds.length}</b></li>
           {u.role === 'student' && <li>محاولات كويز ودرجاتها هتتحذف نهائيًا مع الحساب: <b>{attemptCount}</b></li>}
+          {u.role === 'doctor' && <li>محاضراته هتبقى يتيمة «بدون دكتور»: <b>{orphanLectures}</b></li>}
+          {u.role === 'doctor' && <li>كويزاته هتبقى يتيمة «بدون دكتور» (بدرجات طلابها): <b>{orphanQuizzes}</b></li>}
         </ul>
-        <p className="err">الحذف نهائي من المنصة ومش هيتراجع عنه{u.role === 'student' ? `، وبيشمل حذف ${attemptCount} محاولة كويز بدرجاتها وإجاباتها` : ''}.</p>
+        <p className="err">الحذف نهائي من المنصة ومش هيتراجع عنه{u.role === 'student' ? `، وبيشمل حذف ${attemptCount} محاولة كويز بدرجاتها وإجاباتها` : ''}{u.role === 'doctor' && (orphanLectures + orphanQuizzes > 0) ? `، و${orphanLectures} محاضرة و${orphanQuizzes} كويز هيبقوا بلا دكتور — تقدر تلاقيهم وتحذفهم من تبويب «المحاضرات والكويزات» بفلتر «بدون دكتور»` : ''}.</p>
         <div className="rowActions">
           <button className="mini danger" disabled={deletingUser} onClick={() => remove(u)}>
             {deletingUser ? 'جاري الحذف…' : 'تأكيد حذف الحساب نهائيًا'}</button>
@@ -2589,11 +2740,14 @@ function ContentAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m:
   const subjectOf = (id: string) => db.subjects.find(s => s.id === id);
   const doctorOf = (id: string) => db.users.find(u => u.id === id);
   const hasOrphans = db.lectures.some(l => !subjectOf(l.subjectId)) || db.quizzes.some(q => !subjectOf(q.subjectId));
+  const hasNoDoctor = db.lectures.some(l => !doctorOf(l.doctorId)) || db.quizzes.some(q => !doctorOf(q.doctorId));
   const matches = (title: string, subjectId: string, doctorId: string) => {
-    if (subjectFilter === '__orphan__' ? !!subjectOf(subjectId) : subjectFilter && subjectId !== subjectFilter) return false;
+    if (subjectFilter === '__orphan__' ? !!subjectOf(subjectId)
+      : subjectFilter === '__no_doctor__' ? !!doctorOf(doctorId)
+      : subjectFilter && subjectId !== subjectFilter) return false;
     const q = normalizeText(search);
     if (!q) return true;
-    return normalizeText(`${title} ${subjectOf(subjectId)?.name || 'مادة محذوفة غير مرتبطة'} ${subjectOf(subjectId)?.code || ''} ${doctorOf(doctorId)?.name || ''}`).includes(q);
+    return normalizeText(`${title} ${subjectOf(subjectId)?.name || 'مادة محذوفة غير مرتبطة'} ${subjectOf(subjectId)?.code || ''} ${doctorOf(doctorId)?.name || 'بدون دكتور دكتور غير موجود يتيمة'}`).includes(q);
   };
   const lectures = db.lectures.filter(l => matches(l.title, l.subjectId, l.doctorId));
   const quizzes = db.quizzes.filter(q => matches(q.title, q.subjectId, q.doctorId));
@@ -2617,10 +2771,11 @@ function ContentAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m:
     <p className="muted">كل المحاضرات والكويزات في المنصة، بما فيها اليتيمة اللي مادتها أو دكتورها مش موجودين. ابحث بالعنوان أو المادة أو الدكتور، وفلتر بالمادة، واحذف بتأكيد واضح.</p>
     <div className="tableTools">
       <label>بحث<input value={search} onChange={e => setSearch(e.target.value)}
-        placeholder="بعنوان المحاضرة/الكويز أو المادة أو الدكتور" /></label>
+        placeholder="بعنوان المحاضرة/الكويز أو المادة أو الدكتور أو «بدون دكتور»" /></label>
       <label>فلتر المادة<select value={subjectFilter} onChange={e => setSubjectFilter(e.target.value)}>
         <option value="">كل المواد</option>
         {hasOrphans && <option value="__orphan__">بدون مادة (يتيمة)</option>}
+        {hasNoDoctor && <option value="__no_doctor__">بدون دكتور (يتيمة)</option>}
         {db.subjects.map(s => <option key={s.id} value={s.id}>{s.name} ({s.code}) — {subjectPlaceLabel(db, s)}</option>)}
       </select></label>
     </div>
@@ -3055,9 +3210,7 @@ function Student({ db, actions, me, say, initialTab }: { db: DB; actions: Action
   return <main className="wrap dash">
     <h2>أهلًا {me.name}</h2><div className="rule" />
     <p className="muted">{facultyNameOf(db, db.programs.find(pr => pr.id === me.programId)) || 'كلية غير محددة'} · {me.program || 'برنامج غير محدد'} · {me.cohortName || cohortLabel(me.cohort)}</p>
-    {mySubjects.length === 0
-      ? <p className="empty">لسه مواد فرقتك ما اتحددتش — تواصل مع مسؤول النظام.</p>
-      : <>
+    <>
         <div className="statRow">
           <Stat n={mySubjects.length} l="مادة مسجلة" />
           <Stat n={db.lectures.filter(l => me.subjectIds.includes(l.subjectId)).length} l="محاضرة متاحة" />
@@ -3069,7 +3222,9 @@ function Student({ db, actions, me, say, initialTab }: { db: DB; actions: Action
           ['quizzes', 'الكويزات', 'حل الكويزات قبل آخر موعد'],
           ['grades', 'درجاتي وإجاباتي', 'درجتك وتفاصيل كل سؤال'],
         ]} />
-        {tab === 'subjects' && <>
+        {tab === 'subjects' && (mySubjects.length === 0
+          ? <p className="empty">لسه مواد فرقتك ما اتحددتش — تواصل مع مسؤول النظام. درجاتك السابقة موجودة في تبويب «درجاتي وإجاباتي».</p>
+          : <>
           <div className="subjectChips">{mySubjects.map(s =>
             <button key={s.id} className={subject?.id === s.id ? 'on' : ''} onClick={() => setSubjectId(s.id)}>
               {s.name}
@@ -3077,7 +3232,7 @@ function Student({ db, actions, me, say, initialTab }: { db: DB; actions: Action
                 <span className="subjectBadge">مفتوحة من {cohortNameOf(db, s.cohortId)}</span>}
             </button>)}</div>
           {subject && <LectureList db={db} me={me} subjectId={subject.id} />}
-        </>}
+        </>)}
         {tab === 'quizzes' && (taking
           ? <TakeQuiz db={db} actions={actions} me={me} quizId={taking} say={say} done={() => { setTaking(null); setTab('grades'); }} />
           : <div className="grid2">{db.quizzes.filter(q => me.subjectIds.includes(q.subjectId)).map(quiz => {
@@ -3099,14 +3254,14 @@ function Student({ db, actions, me, say, initialTab }: { db: DB; actions: Action
           ? <div className="tableWrap"><table><thead><tr><th>الكويز</th><th>المادة</th><th>الدرجة</th><th>النسبة</th><th>التاريخ</th><th>إجاباتي</th></tr></thead>
             <tbody>{myAttempts.map(a => { const quiz = db.quizzes.find(q => q.id === a.quizId); return <React.Fragment key={a.id}>
               <tr>
-                <td>{quiz?.title}</td><td>{db.subjects.find(s => s.id === quiz?.subjectId)?.name}</td>
+                <td>{quiz?.title || 'كويز مادة مقفولة'}</td><td>{db.subjects.find(s => s.id === quiz?.subjectId)?.name || 'مادة مقفولة حاليًا'}</td>
                 <td><b>{a.score}</b> / {a.total}</td><td>{a.total ? Math.round(a.score / a.total * 100) : 0}%</td><td>{a.at}</td>
                 <td><button className="mini" onClick={() => toggleResult(a)}>
                   {expandedAttemptId === a.id ? 'إخفاء الإجابات' : 'عرض إجاباتي 👁'}</button></td></tr>
               {expandedAttemptId === a.id && <tr className="expandedRow"><td colSpan={6}>{resultBox(a)}</td></tr>}
             </React.Fragment>; })}</tbody></table></div>
           : <p className="empty">لسه ما حلّيتش كويزات.</p>)}
-      </>}
+    </>
   </main>;
 }
 
@@ -3452,10 +3607,14 @@ function DemoApp({ mode }: { mode: DemoMode }) {
         say(`المادة «${subject.name}» مربوطة بـ${cohortNameOf(db, subject.cohortId)} أصلًا — انقلها من تبويب «المواد»`);
         return false;
       }
+      if (has) {
+        say(`المادة «${subject?.name || ''}» لازم تفضل مربوطة بفرقة — انقلها لفرقة تانية من تبويب «المواد» أو احذف المادة نفسها`);
+        return false;
+      }
       update(draft => ({
         ...draft,
         subjects: draft.subjects.map(x => x.id === subjectId
-          ? { ...x, cohortId: has ? undefined : cohortId } : x),
+          ? { ...x, cohortId } : x),
       }));
       return true;
     },
@@ -3531,7 +3690,12 @@ function DemoApp({ mode }: { mode: DemoMode }) {
       update(draft => ({
         ...draft,
         users: draft.users.filter(u => u.id !== id),
+        registrationRequests: draft.registrationRequests.filter(r => r.id !== id),
+        rejectedRequests: draft.rejectedRequests.filter(r => r.id !== id),
         attempts: draft.attempts.filter(a => a.studentId !== id),
+        // زي DB: محاضرات/كويزات الدكتور المحذوف تبقى يتيمة بلا دكتور
+        lectures: draft.lectures.map(l => l.doctorId === id ? { ...l, doctorId: '' } : l),
+        quizzes: draft.quizzes.map(q => q.doctorId === id ? { ...q, doctorId: '' } : q),
       }));
       return true;
     },
