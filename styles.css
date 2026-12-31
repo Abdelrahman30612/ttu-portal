@@ -127,3 +127,29 @@ button.btn:disabled{opacity:.5;cursor:not-allowed}
 .loginCard.registerCard{width:min(720px,100%)}
 .subjectBadge{display:inline-block;margin-inline-start:8px;background:#f7ecd2;color:#7a5c17;font-size:11px;font-weight:800;padding:2px 9px;border-radius:99px;vertical-align:middle}
 .regSubjects .muted{text-align:right}
+
+/* dynamic programs/cohorts, tables, confirmations */
+.programDesc{display:block;margin-top:4px;color:var(--muted);font-weight:400;font-size:13px;line-height:1.7}
+textarea:focus{outline:2px solid var(--gold2);border-color:transparent}
+.rowActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+a.mini{text-decoration:none;color:var(--ink);display:inline-block}
+.mini:disabled{opacity:.45;cursor:not-allowed}
+.confirmBox{border:1.5px solid #e5c4c4;background:#fdf3f3;border-radius:10px;padding:18px;display:grid;gap:10px}
+.confirmBox p{margin:0;line-height:1.8}
+.linkCounts{list-style:none;margin:0;padding:0;display:flex;gap:10px 22px;flex-wrap:wrap}
+.linkCounts li{background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 12px;font-size:14px}
+.tableTools{display:grid;grid-template-columns:2fr 1fr 1fr;gap:14px;margin-bottom:16px;align-items:end}
+.expandedRow>td{background:var(--soft)}
+.subjectNames{max-width:380px;line-height:1.8}
+@media(max-width:860px){.tableTools{grid-template-columns:1fr}}
+
+/* honeypot + mobile nav (logout must stay reachable on phones) */
+.honeypot{position:absolute!important;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none}
+@media(max-width:860px){
+  nav{display:flex!important;gap:10px;align-items:center}
+  nav a:first-child{display:none}
+  .who{display:none}
+  .head{flex-wrap:wrap}
+  .brand b{font-size:17px}
+  .brand img{height:44px}
+}
