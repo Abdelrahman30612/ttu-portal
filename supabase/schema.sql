@@ -29,7 +29,7 @@
 --     (قاعدة بيانات قائمة؟ شغّل migration-cohorts.sql ثم
 --      migration-signup-subjects.sql ثم migration-full-control.sql ثم
 --      migration-security-fixes.sql ثم migration-faculties.sql ثم
---      migration-audit-fixes.sql بالترتيب للأمام فقط بدل الملف ده.)
+--      migration-audit-fixes.sql ثم migration-audit2-fixes.sql بالترتيب للأمام فقط بدل الملف ده.)
 --   * حذف برنامج/فرقة/مادة ممنوع عند وجود روابط مرتبطة، فلا تضيع
 --     حسابات أو محاضرات أو كويزات أو درجات بصمت.
 --   * إجابات الكويز الصحيحة (quiz_questions.correct_index) لا تصل للطالب
@@ -97,7 +97,7 @@ create table if not exists public.profiles (
   -- مواد افتراضية من فرقة الطالب استبعدها (هو عند التسجيل أو المسؤول
   -- لاحقًا) فلا تظهر له رغم أنها من مواد فرقته
   excluded_subject_ids uuid[] not null default '{}'
-    check (cardinality(excluded_subject_ids) <= 100),
+    check (cardinality(excluded_subject_ids) <= 1000),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -155,7 +155,14 @@ create table if not exists public.lectures (
   ),
   kind text not null check (kind in ('youtube', 'drive')),
   description text not null default '' check (char_length(description) <= 600),
-  lecture_date date not null default current_date,
+  lecture_date date not null default current_date
+    check (lecture_date >= date '2000-01-01'),
+  constraint lectures_kind_url_match check (
+    (kind = 'youtube'
+      and url ~ '^https://(www\.youtube\.com/watch\?v=|youtu\.be/)[A-Za-z0-9_-]{6,20}$')
+    or (kind = 'drive'
+      and url ~ '^https://drive\.google\.com/file/d/[A-Za-z0-9_-]{10,128}/view$')
+  ),
   created_at timestamptz not null default now()
 );
 
@@ -192,6 +199,51 @@ create table if not exists public.quiz_attempts (
   created_at timestamptz not null default now(),
   unique (quiz_id, student_id)
 );
+
+-- أعمدة المراحل الأحدث على قاعدة قديمة قبل أي index/قيد عليها، عشان
+-- إعادة تشغيل schema.sql على قاعدة قبل الكليتين ما تفشلش بخطأ غامض
+-- (column does not exist) — الترحيل والفحوص الواضحة تحت بعدها.
+alter table public.programs add column if not exists faculty_id uuid;
+alter table public.programs add column if not exists faculty_name text;
+alter table public.programs add column if not exists description text not null default '';
+alter table public.programs add column if not exists sort_order int not null default 0;
+alter table public.cohorts add column if not exists cohort_number int;
+alter table public.cohorts add column if not exists sort_order int not null default 0;
+alter table public.profiles add column if not exists program_id uuid;
+alter table public.profiles add column if not exists cohort_id uuid;
+alter table public.profiles add column if not exists program text;
+alter table public.profiles add column if not exists cohort int;
+alter table public.profiles add column if not exists requested_subject_ids uuid[] not null default '{}';
+alter table public.profiles add column if not exists excluded_subject_ids uuid[] not null default '{}';
+alter table public.subjects add column if not exists program_id uuid;
+alter table public.subjects add column if not exists program text;
+alter table public.subjects add column if not exists cohort_id uuid;
+alter table public.subjects add column if not exists level text not null default 'عام';
+alter table public.cohort_subjects add column if not exists cohort_id uuid;
+alter table public.cohort_subjects add column if not exists program text;
+alter table public.cohort_subjects add column if not exists cohort int;
+alter table public.lectures add column if not exists kind text not null default 'youtube';
+alter table public.lectures add column if not exists description text not null default '';
+alter table public.lectures add column if not exists lecture_date date not null default current_date;
+alter table public.quizzes add column if not exists question_count int not null default 0;
+alter table public.quizzes add column if not exists total_points int not null default 0;
+
+-- قيود فريدة تحتاجها عبارات on conflict تحت على قاعدة قديمة بلا PK كامل
+do $$
+begin
+  if exists (select 1 from public.subjects group by code having count(*) > 1) then
+    raise exception 'فيه مواد مكررة الكود في قاعدة البيانات القديمة: وحّد أكواد المواد (كل مادة كود فريد) من تبويب «المواد» وبعدين شغّل schema.sql تاني.';
+  end if;
+  if exists (select 1 from public.cohort_subjects
+             where cohort_id is not null
+             group by cohort_id, subject_id having count(*) > 1) then
+    raise exception 'فيه روابط فرقة/مادة مكررة في قاعدة البيانات القديمة: شيل التكرار من قسم مواد الفرق وبعدين شغّل schema.sql تاني.';
+  end if;
+end $$;
+create unique index if not exists idx_subjects_code_unique
+  on public.subjects (code);
+create unique index if not exists idx_cohort_subjects_pair_unique
+  on public.cohort_subjects (cohort_id, subject_id);
 
 create index if not exists idx_doctor_subjects_subject on public.doctor_subjects (subject_id);
 create index if not exists idx_student_subjects_subject on public.student_subjects (subject_id);
@@ -411,6 +463,8 @@ returns trigger language plpgsql security definer set search_path = public as $$
 declare
   v_program public.programs%rowtype;
   v_cohort public.cohorts%rowtype;
+  v_ordinals text[] := array['الأول','الثاني','الثالث','الرابع','الخامس',
+                             'السادس','السابع','الثامن','التاسع','العاشر'];
 begin
   if new.program_id is null and nullif(trim(coalesce(new.program, '')), '') is not null then
     select * into v_program from public.programs
@@ -440,6 +494,13 @@ begin
   end if;
   new.program := v_program.name;
   new.level := nullif(trim(coalesce(new.level, '')), '');
+  -- المستوى يتبع الفرقة: عند الإنشاء أو تغيير الفرقة، مستوى المادة
+  -- يبقى مستوى فرقتها الجديدة (لو الفرقة مرقّمة)
+  if v_cohort.cohort_number is not null
+     and (tg_op = 'INSERT' or old.cohort_id is distinct from new.cohort_id) then
+    new.level := 'المستوى ' || coalesce(
+      v_ordinals[v_cohort.cohort_number], v_cohort.cohort_number::text);
+  end if;
   if new.level is null then new.level := 'عام'; end if;
   return new;
 end;
@@ -713,28 +774,30 @@ create trigger cohorts_delete_guard
 create or replace function public.guard_subject_delete()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
-  v_lectures int; v_quizzes int; v_doctors int; v_students int; v_requests int; v_attempts int;
+  v_lectures int; v_quizzes int; v_doctors int; v_students int; v_attempts int;
   v_cohort_students int;
 begin
   select count(*) into v_lectures from public.lectures where subject_id = old.id;
   select count(*) into v_quizzes from public.quizzes where subject_id = old.id;
   select count(*) into v_doctors from public.doctor_subjects where subject_id = old.id;
   select count(*) into v_students from public.student_subjects where subject_id = old.id;
-  -- طلاب فرقة المادة المعتمدون مرتبطون بها افتراضيًا حتى لو مفيش صف
-  -- student_subjects (ومستبعدوها بيتحسبوا في v_requests) — زي الواجهة
   select count(*) into v_cohort_students from public.profiles
-  where role = 'student' and status = 'approved' and cohort_id = old.cohort_id;
-  select count(*) into v_requests from public.profiles
-  where old.id = any (requested_subject_ids)
-     or old.id = any (excluded_subject_ids);
+  where role = 'student' and status = 'approved' and cohort_id = old.cohort_id
+    and not (old.id = any (excluded_subject_ids));
   select count(*) into v_attempts
   from public.quiz_attempts a
   join public.quizzes q on q.id = a.quiz_id
   where q.subject_id = old.id;
-  if v_lectures + v_quizzes + v_doctors + v_students + v_requests + v_attempts + v_cohort_students > 0 then
-    raise exception 'لا يمكن حذف المادة «%»: مرتبطة بـ % محاضرة و% كويز و% محاولة/درجة طالب و% دكتور و% طالب إضافي و% طالب في فرقتها و% طلب/استبعاد — شيل الروابط الأول (حذف المادة كان هيمسح درجات الطلاب)',
-      old.name, v_lectures, v_quizzes, v_attempts, v_doctors, v_students, v_cohort_students, v_requests;
+  if v_lectures + v_quizzes + v_doctors + v_students + v_attempts + v_cohort_students > 0 then
+    raise exception 'لا يمكن حذف المادة «%»: مرتبطة بـ % محاضرة و% كويز و% محاولة/درجة طالب و% دكتور و% طالب إضافي و% طالب فعلي في فرقتها — شيل الروابط الأول (حذف المادة كان هيمسح درجات الطلاب)',
+      old.name, v_lectures, v_quizzes, v_attempts, v_doctors, v_students, v_cohort_students;
   end if;
+  -- تنضيف مراجع المادة من طلبات/استبعادات ما عادتش مانعة للحذف
+  update public.profiles
+  set requested_subject_ids = array_remove(requested_subject_ids, old.id),
+      excluded_subject_ids = array_remove(excluded_subject_ids, old.id)
+  where old.id = any (requested_subject_ids)
+     or old.id = any (excluded_subject_ids);
   return old;
 end;
 $$;
@@ -803,6 +866,26 @@ $$;
 revoke all on function public.app_role(), public.is_admin(), public.teaches(uuid), public.enrolled(uuid) from public, anon;
 grant execute on function public.app_role(), public.is_admin(), public.teaches(uuid), public.enrolled(uuid) to authenticated;
 
+create or replace function public.has_my_attempt(p_quiz_id uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from public.quiz_attempts
+    where quiz_id = p_quiz_id and student_id = auth.uid()
+  )
+$$;
+
+create or replace function public.quiz_has_attempts(p_quiz_id uuid)
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from public.quiz_attempts where quiz_id = p_quiz_id
+  )
+$$;
+
+revoke all on function public.has_my_attempt(uuid), public.quiz_has_attempts(uuid)
+  from public, anon;
+grant execute on function public.has_my_attempt(uuid), public.quiz_has_attempts(uuid)
+  to authenticated;
+
 -- ----------------------------------------------------------------------------
 -- إنشاء profile تلقائيًا عند تسجيل حساب في Supabase Auth.
 -- دائمًا طالب pending مهما كانت الـmetadata — ترقية الدور/الاعتماد للمسؤول فقط.
@@ -814,6 +897,7 @@ declare
   v_name text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'name', '')), '');
   v_program_id uuid := null;
   v_cohort_id uuid := null;
+  v_cohort_program_id uuid := null;
   v_requested uuid[] := '{}';
 begin
   begin
@@ -826,10 +910,14 @@ begin
   end;
 
   if v_cohort_id is not null then
-    select program_id into v_program_id from public.cohorts where id = v_cohort_id;
-    if not found then
+    select program_id into v_cohort_program_id
+    from public.cohorts where id = v_cohort_id;
+    if found then
+      -- الفرقة الصالحة تحدد برنامجها
+      v_program_id := v_cohort_program_id;
+    else
+      -- الفرقة اتحذفت: صفّرها هي بس، وسيب البرنامج الصالح زي ما هو
       v_cohort_id := null;
-      v_program_id := null;
     end if;
   end if;
 
@@ -852,16 +940,22 @@ begin
     v_program_id := null;
     v_cohort_id := null;
   end if;
+  if v_cohort_id is not null and not exists (
+    select 1 from public.cohorts
+    where id = v_cohort_id and program_id = v_program_id
+  ) then
+    v_cohort_id := null;
+  end if;
 
   if v_program_id is not null
      and jsonb_typeof(new.raw_user_meta_data -> 'subject_ids') = 'array' then
     select coalesce(array_agg(s.id), '{}')
     into v_requested
     from (
-      select distinct value as raw_id
+      select distinct lower(value) as raw_id
       from jsonb_array_elements_text(new.raw_user_meta_data -> 'subject_ids')
       where value ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-      limit 50
+      limit 100
     ) picked
     join public.subjects s
       on s.id = picked.raw_id::uuid and s.program_id = v_program_id;
@@ -914,6 +1008,212 @@ create trigger cohorts_touch before update on public.cohorts
   for each row execute function public.touch_updated_at();
 
 
+-- حدود مصفوفات المواد: المختارة 100 (موحّد مع الواجهة وhandle_new_user)،
+-- والمستبعدة 1000 (فرقة كبيرة موادها الافتراضية أكتر من 100 ما تكسرش
+-- الموافقة على الطلب).
+-- ----------------------------------------------------------------------------
+do $$
+declare
+  v_constraint record;
+begin
+  for v_constraint in
+    select conname from pg_constraint
+    where conrelid = 'public.profiles'::regclass
+      and contype = 'c'
+      and (pg_get_constraintdef(oid) like '%requested_subject_ids%'
+           or pg_get_constraintdef(oid) like '%excluded_subject_ids%')
+      and conname not in ('profiles_requested_subject_ids_max',
+                          'profiles_excluded_subject_ids_max')
+  loop
+    execute format('alter table public.profiles drop constraint %I', v_constraint.conname);
+  end loop;
+  if not exists (select 1 from pg_constraint
+                 where conname = 'profiles_requested_subject_ids_max') then
+    alter table public.profiles
+      add constraint profiles_requested_subject_ids_max
+      check (cardinality(requested_subject_ids) <= 100);
+  end if;
+  if not exists (select 1 from pg_constraint
+                 where conname = 'profiles_excluded_subject_ids_max') then
+    alter table public.profiles
+      add constraint profiles_excluded_subject_ids_max
+      check (cardinality(excluded_subject_ids) <= 1000);
+  end if;
+end $$;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'lectures_kind_url_match') then
+    alter table public.lectures
+      add constraint lectures_kind_url_match check (
+        (kind = 'youtube'
+          and url ~ '^https://(www\.youtube\.com/watch\?v=|youtu\.be/)[A-Za-z0-9_-]{6,20}$')
+        or (kind = 'drive'
+          and url ~ '^https://drive\.google\.com/file/d/[A-Za-z0-9_-]{10,128}/view$')
+      ) not valid;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'lectures_date_sane') then
+    alter table public.lectures
+      add constraint lectures_date_sane check (
+        lecture_date >= date '2000-01-01'
+      ) not valid;
+  end if;
+end $$;
+
+create or replace function public.guard_sort_order()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.sort_order is null or new.sort_order < 0 or new.sort_order > 1000000 then
+    raise exception 'ترتيب العرض لازم يكون رقمًا صحيحًا من صفر إلى مليون';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists faculties_sort_order_guard on public.faculties;
+create trigger faculties_sort_order_guard
+  before insert or update on public.faculties
+  for each row execute function public.guard_sort_order();
+drop trigger if exists programs_sort_order_guard on public.programs;
+create trigger programs_sort_order_guard
+  before insert or update on public.programs
+  for each row execute function public.guard_sort_order();
+drop trigger if exists cohorts_sort_order_guard on public.cohorts;
+create trigger cohorts_sort_order_guard
+  before insert or update on public.cohorts
+  for each row execute function public.guard_sort_order();
+
+create or replace function public.guard_lecture_change()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.kind = 'youtube'
+     and new.url !~ '^https://(www\.youtube\.com/watch\?v=|youtu\.be/)[A-Za-z0-9_-]{6,20}$' then
+    raise exception 'نوع المحاضرة YouTube لكن الرابط مش رابط يوتيوب رسمي — راجع الرابط';
+  end if;
+  if new.kind = 'drive'
+     and new.url !~ '^https://drive\.google\.com/file/d/[A-Za-z0-9_-]{10,128}/view$' then
+    raise exception 'نوع المحاضرة Google Drive لكن الرابط مش رابط درايف رسمي — راجع الرابط';
+  end if;
+  if new.lecture_date is null
+     or new.lecture_date < date '2000-01-01'
+     or new.lecture_date > (now() at time zone 'Africa/Cairo')::date + 1 then
+    raise exception 'تاريخ المحاضرة غير معقول — لازم يكون تاريخًا حقيقيًا مش في المستقبل';
+  end if;
+  if tg_op = 'UPDATE' and auth.uid() is not null and not public.is_admin()
+     and old.doctor_id is not null
+     and new.doctor_id is distinct from old.doctor_id then
+    raise exception 'ملكية المحاضرة لا تتنقل لدكتور تاني — المسؤول بس يقدر ينقلها';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists lectures_change_guard on public.lectures;
+create trigger lectures_change_guard
+  before insert or update on public.lectures
+  for each row execute function public.guard_lecture_change();
+
+create or replace function public.guard_quiz_change()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if public.quiz_has_attempts(old.id)
+     and (new.title is distinct from old.title
+          or new.due is distinct from old.due
+          or new.subject_id is distinct from old.subject_id
+          or new.doctor_id is distinct from old.doctor_id) then
+    raise exception 'الكويز اتحلّ من طالب على الأقل فاتجمّد — ما ينفعش تعديل عنوانه أو موعده أو مادته بعد أول محاولة';
+  end if;
+  select count(*), coalesce(sum(points), 0)
+    into new.question_count, new.total_points
+  from public.quiz_questions where quiz_id = old.id;
+  return new;
+end;
+$$;
+
+drop trigger if exists quizzes_change_guard on public.quizzes;
+create trigger quizzes_change_guard
+  before update on public.quizzes
+  for each row execute function public.guard_quiz_change();
+
+create or replace function public.guard_quiz_question_change()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_quiz_id uuid := coalesce(new.quiz_id, old.quiz_id);
+begin
+  if exists (select 1 from public.quizzes where id = v_quiz_id)
+     and public.quiz_has_attempts(v_quiz_id) then
+    raise exception 'الكويز اتحلّ من طالب على الأقل فأسئلته وإجاباته الصحيحة اتجمّدت — التعديل كان هيغيّر درجات متسجلة';
+  end if;
+  if tg_op = 'UPDATE' and new.quiz_id is distinct from old.quiz_id
+     and exists (select 1 from public.quizzes where id = old.quiz_id)
+     and public.quiz_has_attempts(old.quiz_id) then
+    raise exception 'الكويز اتحلّ من طالب على الأقل فأسئلته اتجمّدت';
+  end if;
+  return coalesce(new, old);
+end;
+$$;
+
+drop trigger if exists quiz_questions_change_guard on public.quiz_questions;
+create trigger quiz_questions_change_guard
+  before insert or update or delete on public.quiz_questions
+  for each row execute function public.guard_quiz_question_change();
+
+create or replace function public.sync_quiz_totals()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_quiz_id uuid := coalesce(new.quiz_id, old.quiz_id);
+begin
+  update public.quizzes q
+  set question_count = (select count(*) from public.quiz_questions
+                        where quiz_id = v_quiz_id),
+      total_points = (select coalesce(sum(points), 0)
+                      from public.quiz_questions where quiz_id = v_quiz_id)
+  where q.id = v_quiz_id;
+  if tg_op = 'UPDATE' and new.quiz_id is distinct from old.quiz_id then
+    update public.quizzes q
+    set question_count = (select count(*) from public.quiz_questions
+                          where quiz_id = old.quiz_id),
+        total_points = (select coalesce(sum(points), 0)
+                        from public.quiz_questions where quiz_id = old.quiz_id)
+    where q.id = old.quiz_id;
+  end if;
+  return coalesce(new, old);
+end;
+$$;
+
+drop trigger if exists quiz_questions_totals_sync on public.quiz_questions;
+create trigger quiz_questions_totals_sync
+  after insert or update or delete on public.quiz_questions
+  for each row execute function public.sync_quiz_totals();
+
+create or replace function public.check_quiz_positions()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_quiz_id uuid := coalesce(new.quiz_id, old.quiz_id);
+  v_count int;
+  v_min int;
+  v_max int;
+  v_distinct int;
+begin
+  if not exists (select 1 from public.quizzes where id = v_quiz_id) then
+    return coalesce(new, old);
+  end if;
+  select count(*), min(position), max(position), count(distinct position)
+    into v_count, v_min, v_max, v_distinct
+  from public.quiz_questions where quiz_id = v_quiz_id;
+  if v_count > 0 and (v_min <> 0 or v_max <> v_count - 1 or v_distinct <> v_count) then
+    raise exception 'ترتيب أسئلة الكويز لازم يكون متسلسلًا من أول سؤال لآخر سؤال من غير فجوات — أنشئ الكويز أو عدّله من الواجهة';
+  end if;
+  return coalesce(new, old);
+end;
+$$;
+
+drop trigger if exists quiz_questions_positions_check on public.quiz_questions;
+create constraint trigger quiz_questions_positions_check
+  after insert or update or delete on public.quiz_questions
+  deferrable initially deferred
+  for each row execute function public.check_quiz_positions();
+
 -- ----------------------------------------------------------------------------
 -- RLS
 -- ----------------------------------------------------------------------------
@@ -961,32 +1261,12 @@ create policy cohorts_admin_write on public.cohorts
   using (public.is_admin()) with check (public.is_admin());
 
 -- profiles: صاحب الحساب يرى نفسه (حتى لو pending لعرض حالة الطلب)،
--- المسؤول يرى ويدير الكل، الدكتور يرى طلاب مواده فقط (لعرض الدرجات).
+-- المسؤول يرى ويدير الكل. الدكتور لا يقرأ profiles مباشرة (بريده
+-- لا يصل للدكتور) — بياناته من RPC visible_profiles_no_email بلا بريد.
 drop policy if exists profiles_select on public.profiles;
 create policy profiles_select on public.profiles for select to authenticated using (
   id = auth.uid()
   or public.is_admin()
-  or (
-    public.app_role() = 'doctor'
-    and role = 'student'
-    and status = 'approved'
-    and exists (
-      select 1 from public.doctor_subjects ds
-      where ds.doctor_id = auth.uid()
-        and (
-          exists (
-            select 1 from public.student_subjects ss
-            where ss.student_id = profiles.id and ss.subject_id = ds.subject_id
-          )
-          or exists (
-            select 1 from public.cohort_subjects cs
-            where cs.subject_id = ds.subject_id
-              and cs.cohort_id = profiles.cohort_id
-              and not (ds.subject_id = any (profiles.excluded_subject_ids))
-          )
-        )
-    )
-  )
 );
 
 -- التعديل (دور/حالة/برنامج/اسم) للمسؤول فقط. لا insert من الواجهة:
@@ -1052,38 +1332,40 @@ create policy lectures_doctor_insert on public.lectures for insert to authentica
 
 drop policy if exists lectures_doctor_update on public.lectures;
 create policy lectures_doctor_update on public.lectures for update to authenticated
-  using (public.teaches(subject_id))
-  with check (doctor_id = auth.uid() and public.teaches(subject_id));
-
+  using (
+    public.is_admin()
+    or (doctor_id = auth.uid() and public.teaches(subject_id))
+    or (doctor_id is null and public.teaches(subject_id))
+  )
+  with check (
+    public.is_admin()
+    or (doctor_id = auth.uid() and public.teaches(subject_id))
+  );
 drop policy if exists lectures_delete on public.lectures;
 create policy lectures_delete on public.lectures for delete to authenticated
-  using (public.is_admin() or public.teaches(subject_id));
+  using (
+    public.is_admin()
+    or (doctor_id = auth.uid() and public.teaches(subject_id))
+    or (doctor_id is null and public.teaches(subject_id))
+  );
 
 -- quizzes: نفس منطق المحاضرات. الإنشاء الفعلي من الواجهة عبر create_quiz RPC
 -- لضمان إدخال الأسئلة والمجاميع في transaction واحدة.
 drop policy if exists quizzes_select on public.quizzes;
 create policy quizzes_select on public.quizzes for select to authenticated using (
   public.is_admin() or public.teaches(subject_id) or public.enrolled(subject_id)
-  -- صاحب محاولة مسجلة يفضل شايف اسم الكويز ومادته في درجاته حتى لو
-  -- المادة اتقفلت عنه بعد التسليم
-  or exists (
-    select 1 from public.quiz_attempts a
-    where a.quiz_id = quizzes.id and a.student_id = auth.uid()
-  )
+  or public.has_my_attempt(id)
 );
-
+-- لا إنشاء/تعديل مباشر للكويزات: create_quiz/update_quiz بس
 drop policy if exists quizzes_doctor_insert on public.quizzes;
-create policy quizzes_doctor_insert on public.quizzes for insert to authenticated
-  with check (doctor_id = auth.uid() and public.teaches(subject_id));
-
 drop policy if exists quizzes_doctor_update on public.quizzes;
-create policy quizzes_doctor_update on public.quizzes for update to authenticated
-  using (public.teaches(subject_id))
-  with check (doctor_id = auth.uid() and public.teaches(subject_id));
-
 drop policy if exists quizzes_delete on public.quizzes;
 create policy quizzes_delete on public.quizzes for delete to authenticated
-  using (public.is_admin() or public.teaches(subject_id));
+  using (
+    public.is_admin()
+    or (doctor_id = auth.uid() and public.teaches(subject_id))
+    or (doctor_id is null and public.teaches(subject_id))
+  );
 
 -- quiz_questions: المسؤول ودكتور المادة فقط. لا policy للطالب إطلاقًا —
 -- الأسئلة تصل للطالب عبر get_quiz_questions بدون correct_index.
@@ -1096,19 +1378,9 @@ create policy quiz_questions_select on public.quiz_questions for select to authe
 );
 
 drop policy if exists quiz_questions_write on public.quiz_questions;
-create policy quiz_questions_write on public.quiz_questions for all to authenticated
-  using (
-    public.is_admin() or exists (
-      select 1 from public.quizzes q
-      where q.id = quiz_questions.quiz_id and public.teaches(q.subject_id)
-    )
-  )
-  with check (
-    public.is_admin() or exists (
-      select 1 from public.quizzes q
-      where q.id = quiz_questions.quiz_id and public.teaches(q.subject_id)
-    )
-  );
+drop policy if exists quiz_questions_delete on public.quiz_questions;
+create policy quiz_questions_delete on public.quiz_questions for delete to authenticated
+  using (public.is_admin());
 
 -- quiz_attempts: الطالب يرى محاولاته، الدكتور محاولات كويزات مواده،
 -- المسؤول الكل. لا insert/update/delete من الواجهة — التسليم عبر submit_quiz.
@@ -1159,55 +1431,45 @@ returns void
 language plpgsql security definer set search_path = public as $$
 declare
   v_profile public.profiles%rowtype;
-  v_program_id uuid;
-  v_cohort_id uuid;
   v_selected uuid[];
   v_defaults uuid[];
 begin
   if not public.is_admin() then
     raise exception 'الموافقة على طلبات التسجيل للمسؤول فقط';
   end if;
-  -- FOR UPDATE: موافقتان متزامنتان على نفس الطلب تتسلسلان، والتانية
-  -- تلاقي الحالة approved فترفض بدل ما تعيد كتابة المواد/الاستبعادات
   select * into v_profile from public.profiles where id = p_student_id for update;
   if not found or v_profile.role <> 'student' or v_profile.status not in ('pending', 'rejected') then
     raise exception 'طلب التسجيل غير موجود أو سبق اعتماده';
   end if;
-
-  v_program_id := coalesce(
-    v_profile.program_id,
-    (select s.program_id from public.subjects s
-     where s.id = any (v_profile.requested_subject_ids) limit 1),
-    (select id from public.programs order by sort_order, created_at limit 1)
-  );
-  if v_program_id is null then
-    raise exception 'لا يوجد أي برنامج في المنصة — ضيف برنامجًا الأول';
+  if v_profile.program_id is null
+     or not exists (select 1 from public.programs where id = v_profile.program_id) then
+    raise exception 'طلب «%» ناقص البرنامج — النظام مش هيخمّن برنامجًا افتراضيًا. ارفض الطلب أو احذفه وخلي الطالب يسجل من جديد باختيار كليته وبرنامجه وفرقته', v_profile.name;
   end if;
-
-  v_cohort_id := v_profile.cohort_id;
-  if v_cohort_id is null or not exists (
-    select 1 from public.cohorts
-    where id = v_cohort_id and program_id = v_program_id
-  ) then
-    select id into v_cohort_id from public.cohorts
-    where program_id = v_program_id
-    order by (cohort_number is null), cohort_number, sort_order, created_at
-    limit 1;
-  end if;
-  if v_cohort_id is null then
-    raise exception 'لا توجد أي فرقة لهذا البرنامج — ضيف فرقة الأول';
+  if v_profile.cohort_id is null
+     or not exists (select 1 from public.cohorts
+                    where id = v_profile.cohort_id
+                      and program_id = v_profile.program_id) then
+    raise exception 'طلب «%» ناقص الفرقة أو فرقته اتحذفت — النظام مش هيخمّن فرقة افتراضية. ارفض الطلب أو احذفه وخلي الطالب يسجل من جديد', v_profile.name;
   end if;
 
   select coalesce(array_agg(cs.subject_id), '{}') into v_defaults
   from public.cohort_subjects cs
-  where cs.cohort_id = v_cohort_id;
+  where cs.cohort_id = v_profile.cohort_id;
 
-  select coalesce(array_agg(s.id), '{}') into v_selected
-  from public.subjects s
-  where s.id = any (v_profile.requested_subject_ids)
-    and s.program_id = v_program_id;
   if cardinality(v_profile.requested_subject_ids) = 0 then
+    -- طلب قديم قبل اختيار المواد: افتراضية فرقته
     v_selected := v_defaults;
+  else
+    select coalesce(array_agg(s.id), '{}') into v_selected
+    from public.subjects s
+    where s.id = any (v_profile.requested_subject_ids)
+      and s.program_id = v_profile.program_id;
+    if cardinality(v_selected) = 0 then
+      raise exception 'المواد اللي اختارها «%» اتحذفت أو اتنقلت لبرنامج تاني، فالموافقة كانت هتفعّله بصفر مواد. ارفض الطلب أو احذفه وخليه يسجل من جديد', v_profile.name;
+    end if;
+  end if;
+  if cardinality(v_selected) = 0 then
+    raise exception 'فرقة «%» لسه مفيهاش مواد افتراضية، فالموافقة كانت هتفعّله بصفر مواد. حدد مواد فرقته من تبويب «المواد» الأول وبعدين وافق', v_profile.name;
   end if;
 
   delete from public.student_subjects where student_id = p_student_id;
@@ -1220,8 +1482,6 @@ begin
   update public.profiles
   set role = 'student',
       status = 'approved',
-      program_id = v_program_id,
-      cohort_id = v_cohort_id,
       requested_subject_ids = '{}',
       excluded_subject_ids = coalesce(
         (select array_agg(d) from unnest(v_defaults) as d
@@ -1250,6 +1510,9 @@ declare
   v_is_default boolean;
   v_admin boolean := public.is_admin();
 begin
+  if p_student_id is null or p_subject_id is null or p_enrolled is null then
+    raise exception 'حدد الطالب والمادة وحالة الفتح/الإغلاق صراحة — القيم الفاضية مرفوضة';
+  end if;
   if not v_admin and not public.teaches(p_subject_id) then
     raise exception 'فتح/إغلاق مادة لطالب للمسؤول أو دكتور المادة فقط';
   end if;
@@ -1284,6 +1547,10 @@ begin
     delete from public.student_subjects
     where student_id = p_student_id and subject_id = p_subject_id;
     if v_is_default then
+      if cardinality(v_profile.excluded_subject_ids) >= 1000
+         and not (p_subject_id = any (v_profile.excluded_subject_ids)) then
+        raise exception 'الطالب مستبعد 1000 مادة أصلًا وهو الحد الأقصى — راجع مواده الأول';
+      end if;
       update public.profiles
       set excluded_subject_ids = (
         select coalesce(array_agg(distinct x), '{}')
@@ -1444,8 +1711,7 @@ begin
       and (ss.student_id is not null
         or (cs.subject_id is not null
             and not (p_subject_id = any (p.excluded_subject_ids))))
-    order by p.name, p.id
-    limit 2000; -- حد صريح (الواجهة بتطلب range(0, 1999) بنفس الحد)
+    order by p.name, p.id;
 end;
 $$;
 
@@ -1461,6 +1727,171 @@ grant execute on function
   public.doctor_search_students(uuid, text),
   public.doctor_subject_students(uuid)
   to authenticated;
+
+create or replace function public.visible_profiles_no_email()
+returns table (
+  id uuid,
+  email text,
+  name text,
+  role text,
+  status text,
+  program text,
+  cohort int,
+  program_id uuid,
+  cohort_id uuid,
+  requested_subject_ids uuid[],
+  excluded_subject_ids uuid[],
+  created_at timestamptz
+)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if coalesce(public.app_role() <> 'doctor', true) then
+    raise exception 'قائمة الحسابات بلا بريد للدكاترة المعتمدين فقط';
+  end if;
+  return query
+    select p.id, ''::text, p.name, p.role, p.status, p.program, p.cohort,
+           p.program_id, p.cohort_id, '{}'::uuid[], p.excluded_subject_ids,
+           p.created_at
+    from public.profiles p
+    where p.id = auth.uid()
+       or (
+         p.role = 'student' and p.status = 'approved' and (
+           exists (
+             select 1 from public.doctor_subjects ds
+             where ds.doctor_id = auth.uid()
+               and (
+                 exists (select 1 from public.student_subjects ss
+                         where ss.student_id = p.id and ss.subject_id = ds.subject_id)
+                 or exists (select 1 from public.cohort_subjects cs
+                            where cs.subject_id = ds.subject_id
+                              and cs.cohort_id = p.cohort_id
+                              and not (ds.subject_id = any (p.excluded_subject_ids)))
+               )
+           )
+           or exists (
+             select 1 from public.quiz_attempts a
+             join public.quizzes q on q.id = a.quiz_id
+             join public.doctor_subjects ds
+               on ds.doctor_id = auth.uid() and ds.subject_id = q.subject_id
+             where a.student_id = p.id
+           )
+         )
+       )
+       or (
+         p.role = 'doctor' and p.status = 'approved' and exists (
+           select 1 from public.doctor_subjects mine
+           join public.doctor_subjects theirs
+             on theirs.subject_id = mine.subject_id
+           where mine.doctor_id = auth.uid() and theirs.doctor_id = p.id
+         )
+       )
+    order by p.created_at, p.id;
+end;
+$$;
+
+revoke all on function public.visible_profiles_no_email() from public, anon;
+grant execute on function public.visible_profiles_no_email() to authenticated;
+
+create or replace function public.validate_quiz_payload(
+  p_title text,
+  p_due date,
+  p_questions jsonb
+)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  q jsonb;
+  v_options text[];
+begin
+  if char_length(trim(coalesce(p_title, ''))) not between 1 and 160 then
+    raise exception 'عنوان الكويز لازم من حرف إلى 160 حرفًا';
+  end if;
+  if p_due is not null and p_due < (now() at time zone 'Africa/Cairo')::date then
+    raise exception 'آخر موعد للكويز (%) في الماضي بتوقيت القاهرة — اختر تاريخًا من النهاردة لقدام', p_due;
+  end if;
+  if jsonb_typeof(p_questions) <> 'array'
+     or jsonb_array_length(p_questions) not between 1 and 50 then
+    raise exception 'عدد أسئلة الكويز لازم من 1 إلى 50 سؤالًا';
+  end if;
+  for q in select value from jsonb_array_elements(p_questions) loop
+    if jsonb_typeof(q) <> 'object' then
+      raise exception 'فيه سؤال غير صالح في الكويز — راجع الأسئلة';
+    end if;
+    if char_length(trim(coalesce(q ->> 'text', ''))) not between 1 and 500 then
+      raise exception 'نص كل سؤال لازم من حرف إلى 500 حرف';
+    end if;
+    if jsonb_typeof(q -> 'options') <> 'array'
+       or jsonb_array_length(q -> 'options') <> 4 then
+      raise exception 'كل سؤال لازم له 4 اختيارات بالضبط';
+    end if;
+    select array_agg(trim(o.value) order by o.ord) into v_options
+    from jsonb_array_elements_text(q -> 'options')
+      with ordinality as o(value, ord);
+    if exists (select 1 from unnest(v_options) o
+               where char_length(o) not between 1 and 200) then
+      raise exception 'اختيارات السؤال لازم تكون مكتوبة وكل اختيار لحد 200 حرف — فيه اختيار فاضي أو طويل';
+    end if;
+    if (select count(distinct lower(o)) from unnest(v_options) o) <> 4 then
+      raise exception 'اختيارات السؤال مكررة — اكتب 4 اختيارات مختلفة لكل سؤال';
+    end if;
+    if coalesce(q ->> 'correct', '') !~ '^[0-3]$' then
+      raise exception 'الإجابة الصحيحة لازم تكون اختيارًا من 1 إلى 4';
+    end if;
+    if coalesce(q ->> 'points', '') !~ '^[0-9]+$'
+       or (q ->> 'points')::int not between 1 and 100 then
+      raise exception 'درجة كل سؤال لازم تكون عددًا صحيحًا من 1 إلى 100 (من غير كسور)';
+    end if;
+  end loop;
+end;
+$$;
+
+create or replace function public.update_quiz(
+  p_quiz_id uuid,
+  p_title text,
+  p_due date,
+  p_questions jsonb
+)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_quiz public.quizzes%rowtype;
+  q jsonb;
+  i int := 0;
+begin
+  select * into v_quiz from public.quizzes where id = p_quiz_id for update;
+  if not found then
+    raise exception 'الكويز غير موجود';
+  end if;
+  if not public.is_admin()
+     and not (v_quiz.doctor_id = auth.uid() and public.teaches(v_quiz.subject_id)) then
+    raise exception 'تعديل الكويز لدكتوره صاحب المادة أو المسؤول فقط';
+  end if;
+  if public.quiz_has_attempts(p_quiz_id) then
+    raise exception 'الكويز اتحلّ من طالب على الأقل فاتجمّد — ما ينفعش تعديل أسئلته أو إجاباته أو موعده بعد أول محاولة عشان الدرجات ما تتغيرش';
+  end if;
+  perform public.validate_quiz_payload(p_title, p_due, p_questions);
+  update public.quizzes
+  set title = trim(p_title), due = p_due
+  where id = p_quiz_id;
+  delete from public.quiz_questions where quiz_id = p_quiz_id;
+  for q in select value from jsonb_array_elements(p_questions) loop
+    insert into public.quiz_questions (quiz_id, position, text, options, correct_index, points)
+    values (
+      p_quiz_id, i, trim(q ->> 'text'),
+      array(select trim(o.value)
+            from jsonb_array_elements_text(q -> 'options')
+              with ordinality as o(value, ord) order by o.ord),
+      (q ->> 'correct')::int, (q ->> 'points')::int
+    );
+    i := i + 1;
+  end loop;
+end;
+$$;
+
+revoke all on function public.validate_quiz_payload(text, date, jsonb)
+  from public, anon, authenticated;
+revoke all on function public.update_quiz(uuid, text, date, jsonb) from public, anon;
+grant execute on function public.update_quiz(uuid, text, date, jsonb) to authenticated;
 
 -- تفاصيل إجابات الطالب بعد التسليم فقط: لا تصل الإجابات الصحيحة قبل
 -- وجود محاولة مسجلة باسمه، ولا يرى محاولات غيره.
@@ -1488,14 +1919,18 @@ begin
     raise exception 'لا توجد محاولة مسجلة لك في هذا الكويز';
   end if;
   return query
-    select q.position, q.text, q.options,
-           v_attempt.answers[q.position + 1],
+    select (q.rn - 1)::int, q.text, q.options,
+           v_attempt.answers[q.rn],
            q.correct_index, q.points,
-           case when v_attempt.answers[q.position + 1] = q.correct_index
+           case when v_attempt.answers[q.rn] = q.correct_index
                 then q.points else 0 end
-    from public.quiz_questions q
-    where q.quiz_id = p_quiz_id
-    order by q.position, q.id;
+    from (
+      select qq.text, qq.options, qq.correct_index, qq.points,
+             row_number() over (order by qq.position, qq.id) as rn
+      from public.quiz_questions qq
+      where qq.quiz_id = p_quiz_id
+    ) q
+    order by q.rn;
 end;
 $$;
 
@@ -1552,16 +1987,20 @@ begin
   select count(*), coalesce(sum(points), 0) into v_count, v_total
   from public.quiz_questions where quiz_id = p_quiz_id;
   if v_count = 0 then
-    raise exception 'الكويز بلا أسئلة';
+    raise exception 'الكويز بلا أسئلة — تواصل مع دكتور المادة';
   end if;
   if p_answers is null or cardinality(p_answers) <> v_count
      or exists (select 1 from unnest(p_answers) a where a is null or a < 0 or a > 3) then
-    raise exception 'إجابات غير صالحة';
+    raise exception 'إجابات غير صالحة — جاوب على كل الأسئلة';
   end if;
   select coalesce(sum(q.points), 0) into v_score
-  from public.quiz_questions q
-  where q.quiz_id = p_quiz_id
-    and p_answers[q.position + 1] = q.correct_index;
+  from (
+    select qq.points, qq.correct_index,
+           row_number() over (order by qq.position, qq.id) as rn
+    from public.quiz_questions qq
+    where qq.quiz_id = p_quiz_id
+  ) q
+  where p_answers[q.rn] = q.correct_index;
   insert into public.quiz_attempts (quiz_id, student_id, answers, score, total)
   values (p_quiz_id, auth.uid(), p_answers, v_score, v_total);
   return query select v_score, v_total;
@@ -1583,49 +2022,27 @@ returns uuid
 language plpgsql security definer set search_path = public as $$
 declare
   v_quiz_id uuid;
-  v_total int := 0;
-  v_count int := 0;
   q jsonb;
   i int := 0;
 begin
   if not public.teaches(p_subject_id) then
     raise exception 'ليست لديك صلاحية إنشاء كويز في هذه المادة';
   end if;
-  if char_length(trim(coalesce(p_title, ''))) not between 1 and 160 then
-    raise exception 'عنوان الكويز غير صالح';
-  end if;
-  if jsonb_typeof(p_questions) <> 'array'
-     or jsonb_array_length(p_questions) not between 1 and 50 then
-    raise exception 'عدد الأسئلة لازم من 1 إلى 50';
-  end if;
+  perform public.validate_quiz_payload(p_title, p_due, p_questions);
   insert into public.quizzes (subject_id, doctor_id, title, due)
   values (p_subject_id, auth.uid(), trim(p_title), p_due)
   returning id into v_quiz_id;
   for q in select value from jsonb_array_elements(p_questions) loop
-    if char_length(trim(coalesce(q ->> 'text', ''))) not between 1 and 500
-       or jsonb_typeof(q -> 'options') <> 'array'
-       or jsonb_array_length(q -> 'options') <> 4
-       or exists (
-         select 1 from jsonb_array_elements_text(q -> 'options') o
-         where char_length(trim(o)) not between 1 and 200
-       )
-       or (q ->> 'correct')::int not between 0 and 3
-       or (q ->> 'points')::int not between 1 and 100 then
-      raise exception 'سؤال غير صالح في الكويز';
-    end if;
     insert into public.quiz_questions (quiz_id, position, text, options, correct_index, points)
     values (
       v_quiz_id, i, trim(q ->> 'text'),
-      array(select o.value from jsonb_array_elements_text(q -> 'options') with ordinality as o(value, ord) order by o.ord),
+      array(select trim(o.value)
+            from jsonb_array_elements_text(q -> 'options')
+              with ordinality as o(value, ord) order by o.ord),
       (q ->> 'correct')::int, (q ->> 'points')::int
     );
-    v_total := v_total + (q ->> 'points')::int;
-    v_count := v_count + 1;
     i := i + 1;
   end loop;
-  update public.quizzes
-  set question_count = v_count, total_points = v_total
-  where id = v_quiz_id;
   return v_quiz_id;
 end;
 $$;
@@ -1644,23 +2061,35 @@ returns void
 language plpgsql security definer set search_path = public, auth as $$
 declare
   v_target public.profiles%rowtype;
+  v_auth_meta jsonb;
 begin
   if not public.is_admin() then
     raise exception 'حذف الحسابات للمسؤول فقط';
+  end if;
+  if p_user_id is null then
+    raise exception 'حدد الحساب المراد حذفه';
   end if;
   if p_user_id = auth.uid() then
     raise exception 'لا يمكنك حذف حسابك بنفسك';
   end if;
   select * into v_target from public.profiles where id = p_user_id;
-  if not found then
-    raise exception 'الحساب غير موجود';
+  if found then
+    if v_target.role = 'admin' then
+      raise exception 'لا يمكن حذف حساب مسؤول من المنصة';
+    end if;
+    delete from auth.users where id = p_user_id;
+    delete from public.profiles where id = p_user_id;
+    return;
   end if;
-  if v_target.role = 'admin' then
+  -- مفيش profile: حساب دخول يتيم (اتعمل وفشل إنشاء ملفه) بريده محجوز
+  select raw_user_meta_data into v_auth_meta from auth.users where id = p_user_id;
+  if not found then
+    raise exception 'الحساب غير موجود — لا profile ولا حساب دخول بالمعرّف ده';
+  end if;
+  if coalesce(v_auth_meta ->> 'role', '') = 'admin' then
     raise exception 'لا يمكن حذف حساب مسؤول من المنصة';
   end if;
   delete from auth.users where id = p_user_id;
-  -- لو حساب الدخول كان محذوفًا أصلًا من اللوحة، احذف الـprofile الباقي
-  delete from public.profiles where id = p_user_id;
 end;
 $$;
 
@@ -1675,9 +2104,12 @@ revoke delete on public.faculties from anon, authenticated;
 grant insert, update, delete on public.programs, public.cohorts to authenticated;
 grant select, insert, update, delete on
   public.profiles, public.subjects, public.doctor_subjects, public.student_subjects,
-  public.cohort_subjects,
-  public.lectures, public.quizzes, public.quiz_questions, public.quiz_attempts
+  public.cohort_subjects, public.lectures, public.quiz_attempts
   to authenticated;
+-- الكويزات وأسئلتها: قراءة وحذف بس من الواجهة، الإنشاء/التعديل بـRPC
+revoke insert, update on public.quizzes, public.quiz_questions
+  from anon, authenticated;
+grant select, delete on public.quizzes, public.quiz_questions to authenticated;
 revoke all on function
   public.handle_new_user(), public.touch_updated_at(),
   public.sync_profile_program_cohort(), public.sync_subject_program(),
@@ -1687,7 +2119,10 @@ revoke all on function
   public.guard_subject_delete(), public.check_cohort_subject_program(),
   public.guard_faculty_insert(), public.guard_faculty_delete(),
   public.sync_faculty_rename_after(), public.sync_subject_cohort_link(),
-  public.guard_cohort_subject_delete()
+  public.guard_cohort_subject_delete(),
+  public.guard_sort_order(), public.guard_lecture_change(),
+  public.guard_quiz_change(), public.guard_quiz_question_change(),
+  public.sync_quiz_totals(), public.check_quiz_positions()
   from public, anon, authenticated;
 
 -- ----------------------------------------------------------------------------
@@ -1782,7 +2217,10 @@ on conflict do nothing;
 end;
 $seed$;
 
-insert into public.app_meta (key, value) values ('faculties_applied', 'schema')
+insert into public.app_meta (key, value) values
+  ('faculties_applied', 'schema'),
+  ('audit_fixes_applied', 'schema'),
+  ('audit2_fixes_applied', 'schema')
 on conflict (key) do nothing;
 
 -- ----------------------------------------------------------------------------

@@ -28,7 +28,18 @@
 -- ⚠️ حارس مرحلة: الملف ده بعد الكليتين. لو القاعدة لسه قبل
 -- migration-faculties.sql نوقف برسالة واضحة بدل ما نكسر ترتيب المراحل.
 do $$
+declare
+  v_audit2_applied boolean := false;
 begin
+  if to_regclass('public.app_meta') is not null then
+    execute 'select exists (select 1 from public.app_meta '
+      || 'where key = ''audit2_fixes_applied'')'
+      into v_audit2_applied;
+  end if;
+  if v_audit2_applied
+     or to_regprocedure('public.has_my_attempt(uuid)') is not null then
+    raise exception 'ممنوع إعادة تشغيل migration-audit-fixes.sql: قاعدة البيانات مترقية لمرحلة إصلاحات الاختبار الثاني (migration-audit2-fixes.sql)، وإعادة تشغيله هترجّع تكرار RLS ودوال أقدم. لا تشغّله تاني — قاعدتك محدثة أصلًا.';
+  end if;
   if to_regclass('public.faculties') is null
      or to_regprocedure('public.set_subject_cohort(uuid, uuid)') is null then
     raise exception 'شغّل migration-faculties.sql الأول (وباقي المراحل اللي قبله بالترتيب لو ناقصة) وبعدين شغّل migration-audit-fixes.sql — راجع README.';

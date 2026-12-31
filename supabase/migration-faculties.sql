@@ -11,7 +11,9 @@
 -- ترتيب الترقية الكامل (للأمام فقط):
 --   migration-cohorts.sql ← migration-signup-subjects.sql
 --   ← migration-full-control.sql ← migration-security-fixes.sql
---   ← migration-faculties.sql (الملف ده) ← نشر الواجهة الجديدة.
+--   ← migration-faculties.sql (الملف ده) ← migration-audit-fixes.sql
+--   ← migration-audit2-fixes.sql
+--   ← نشر الواجهة الجديدة.
 -- ممنوع إعادة تشغيل أي مرحلة أقدم بعد الوصول لمرحلة أحدث (في أول كل
 -- ملف قديم حارس بيوقف التنفيذ)، وإعادة تشغيل migration-security-fixes.sql
 -- بعد الملف ده ممنوعة كمان بحارس أُضيف في أوله.
@@ -30,9 +32,10 @@
 --     subject_id وحارس: مادة واحدة لا ترتبط بفرقتين أبدًا، وتغيير فرقة
 --     المادة يتم من تبويب «المواد» أو قسم مواد الفرق (RPC
 --     set_subject_cohort) فينعكس على المرآة تلقائيًا.
---     مواد قديمة بلا أي ربط فرقة تفضل cohort_id = null لحد ما المسؤول
---     يحدد فرقتها من تبويب «المواد» (الواجهة بتنبّه بعددها) — مش
---     بنخمّن فرقتها من نص المستوى.
+--     مواد قديمة بلا أي ربط فرقة تفضل cohort_id = null في المرحلة دي
+--     لحد ما المسؤول يحدد فرقتها من تبويب «المواد» (الواجهة بتنبّه
+--     بعددها) — مش بنخمّن فرقتها من نص المستوى. (المرحلة اللي بعدها
+--     migration-audit-fixes.sql بتخلي الفرقة إجبارية NOT NULL.)
 --   * طالب شايل مادة من فرقة تانية: المسؤول يفتحها له من «الدكاترة
 --     والطلاب» (مرشحو المواد بقوا كل مواد المنصة)، والدكتور يقدر يفتح
 --     مادته هو لطالب معتمد ويغلقها من تبويب «طلاب المادة» في لوحته:
@@ -52,6 +55,31 @@
 --     مربوطة بفرقة من برنامج غير برنامجها — شيل الروابط الزيادة من
 --     قسم مواد الفرق وسيب ربطًا واحدًا لكل مادة قبل التشغيل.
 -- ============================================================================
+
+-- ⚠️ حارس downgrade: إعادة تشغيل الملف ده بعد migration-audit-fixes.sql
+-- أو schema.sql الحالي أو migration-audit2-fixes.sql هترجّع 6 دوال قديمة
+-- بصمت وتكسر حذف المواد وفرقتها الإجبارية. بنكشف علامة audit أو
+-- subjects.cohort_id NOT NULL ونوقف قبل أي تغيير.
+do $$
+declare
+  v_audit_applied boolean := false;
+begin
+  if to_regclass('public.app_meta') is not null then
+    execute 'select exists (select 1 from public.app_meta '
+      || 'where key in (''audit_fixes_applied'', ''audit2_fixes_applied''))'
+      into v_audit_applied;
+  end if;
+  if v_audit_applied
+     or to_regprocedure('public.has_my_attempt(uuid)') is not null
+     or to_regprocedure('public.has_my_attempt(uuid)') is not null
+     or exists (
+       select 1 from information_schema.columns
+       where table_schema = 'public' and table_name = 'subjects'
+         and column_name = 'cohort_id' and is_nullable = 'NO'
+     ) then
+    raise exception 'ممنوع إعادة تشغيل migration-faculties.sql: قاعدة البيانات مترقية لمرحلة أحدث (إصلاحات الاختبار)، وإعادة تشغيله هترجّع دوال قديمة وتكسر حذف المواد. لا تشغّله تاني — للترقية من حالتك شغّل migration-audit2-fixes.sql لو لسه ما اتشغلش، أو راجع README.';
+  end if;
+end $$;
 
 begin;
 
