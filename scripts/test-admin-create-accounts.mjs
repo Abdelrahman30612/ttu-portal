@@ -107,4 +107,46 @@ check('سطر التوقيع في فوتر واحد لكل الصفحات ورا
   assert.match(app, /Created by <a href="https:\/\/www\.linkedin\.com\/in\/abdelrahman-%D9%90mustafa\/" target="_blank" rel="noreferrer">Abdelrahman<\/a>/);
 });
 
+
+check('بريد واسم أطول من الحد يُرفضان لا يُقصّان', () => {
+  const longEmail = 'a'.repeat(250) + '@example.com';
+  assert.ok('error' in validateAccountInput({
+    name: 'طالب', email: longEmail, password: 'password-123', role: 'doctor',
+  }));
+  assert.ok('error' in validateAccountInput({
+    name: 'ا'.repeat(101), email: 'x@example.com', password: 'password-123', role: 'doctor',
+  }));
+});
+
+check('subjectIds غير مصفوفة مرفوضة وتكرار UUID بحالة أحرف يتوحّد', () => {
+  assert.ok('error' in validateAccountInput({
+    name: 'دكتور', email: 'd@example.com', password: 'password-123',
+    role: 'doctor', subjectIds: subjectId,
+  }));
+  const r = validateAccountInput({
+    name: 'دكتور', email: 'd@example.com', password: 'password-123',
+    role: 'doctor', subjectIds: [subjectId.toUpperCase(), subjectId],
+  });
+  assert.ok('account' in r);
+  assert.deepEqual(r.account.subjectIds, [subjectId]);
+});
+
+check('migration-audit2: كسر تكرار RLS وتجميد كويز وبريد الدكتور وحراس downgrade', () => {
+  const audit2 = readFileSync(new URL('../supabase/migration-audit2-fixes.sql', import.meta.url), 'utf8');
+  const schema = readFileSync(new URL('../supabase/schema.sql', import.meta.url), 'utf8');
+  const faculties = readFileSync(new URL('../supabase/migration-faculties.sql', import.meta.url), 'utf8');
+  for (const sql of [audit2, schema]) {
+    assert.match(sql, /has_my_attempt\(id\)/);
+    assert.doesNotMatch(sql, /exists \(\s*select 1 from public\.quiz_attempts a\s*where a\.quiz_id = quizzes\.id/);
+    assert.match(sql, /visible_profiles_no_email/);
+    assert.match(sql, /update_quiz/);
+    assert.match(sql, /audit2_fixes_applied/);
+  }
+  assert.match(faculties, /حارس downgrade/);
+  assert.match(faculties, /audit_fixes_applied/);
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(app, /\['الطالب', 'البريد', 'الدرجة'/);
+  assert.match(app, /visible_profiles_no_email/);
+});
+
 console.log(`\n${passed}/${passed} اختبار ناجح`);
