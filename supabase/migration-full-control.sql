@@ -23,15 +23,24 @@
 
 -- ⚠️ حارس ترقية: الملف ده مرحلة قبل إصلاحات الأمان. لو قاعدة البيانات
 -- وصلت لمرحلة migration-security-fixes.sql (علاماتها: دالة
--- admin_delete_user أو جدول app_meta) أو اتعملت من schema.sql الحالي،
--- إعادة تشغيله هترجّع approve_registration القديمة فزرار «قبول بعد
--- إعادة النظر» هيبطل يشتغل، وترجّع دوال أقدم — فبنوقف التنفيذ فورًا
--- برسالة واضحة قبل أي تغيير. (لو حصل وشغّلته قبل الحارس ده، شغّل
--- migration-security-fixes.sql بعده عشان يرجّع الدوال الأحدث.)
+-- admin_delete_user أو مفتاح seed_applied في app_meta) أو اتعملت من
+-- schema.sql الحالي، إعادة تشغيله هترجّع approve_registration القديمة
+-- فزرار «قبول بعد إعادة النظر» هيبطل يشتغل، وترجّع دوال أقدم — فبنوقف
+-- التنفيذ فورًا برسالة واضحة قبل أي تغيير. (لو حصل وشغّلته قبل الحارس
+-- ده، شغّل migration-security-fixes.sql بعده عشان يرجّع الدوال الأحدث.)
+-- ملحوظة: مجرد وجود جدول app_meta مش علامة أمان — migration-cohorts.sql
+-- بينشئه بمفتاح cohorts_backfill_applied، والقاعدة دي لسه محتاجة الملف
+-- ده في سلسلة الترقية، فالحارس بيتحقق من مفتاح seed_applied تحديدًا.
 do $$
+declare
+  v_seed_applied boolean := false;
 begin
+  if to_regclass('public.app_meta') is not null then
+    execute 'select exists (select 1 from public.app_meta where key = ''seed_applied'')'
+      into v_seed_applied;
+  end if;
   if to_regprocedure('public.admin_delete_user(uuid)') is not null
-     or to_regclass('public.app_meta') is not null then
+     or v_seed_applied then
     raise exception 'ممنوع إعادة تشغيل migration-full-control.sql: قاعدة البيانات مترقية لمرحلة إصلاحات الأمان (migration-security-fixes.sql) أو معمولة من schema.sql الحالي، وإعادة تشغيله هترجّع دالة قبول الطلبات القديمة فزرار «قبول بعد إعادة النظر» هيبطل يشتغل. لا تشغّله تاني — قاعدتك محدثة أصلًا، ولو كنت شغّلته بالغلط شغّل migration-security-fixes.sql بعده عشان يرجّع الدوال الأحدث.';
   end if;
 end $$;
