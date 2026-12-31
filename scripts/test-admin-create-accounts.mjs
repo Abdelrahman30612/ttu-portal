@@ -104,7 +104,7 @@ check('سطر التوقيع في فوتر واحد لكل الصفحات ورا
   const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
   assert.equal((app.match(/<SiteFooter \/>/g) || []).length, 2);
   assert.equal((app.match(/creditLine/g) || []).length, 1);
-  assert.match(app, /معمولة بواسطة <a href="https:\/\/www\.linkedin\.com\/in\/abdelrahman-%D9%90mustafa\/" target="_blank" rel="noreferrer">عبدالرحمن مصطفى عبدالرازق<\/a>/);
+  assert.match(app, /Created by <a href="https:\/\/www\.linkedin\.com\/in\/abdelrahman-%D9%90mustafa\/" target="_blank" rel="noreferrer">Abdelrahman<\/a>/);
 });
 
 console.log(`\n${passed}/${passed} اختبار ناجح`);
