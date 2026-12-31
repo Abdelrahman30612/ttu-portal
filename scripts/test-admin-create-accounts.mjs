@@ -80,12 +80,31 @@ check('Edge Function تتحقق من مسؤول معتمد ولا تعيد كل�
   assert.doesNotMatch(fn, /json\(\{ results:.*password/);
 });
 
-check('الواجهة تسقط للقديمة عند 404 فقط ومع رسالة واضحة', () => {
+check('لا مسار احتياطي signUp: فشل الدالة رسالته انشر الدالة أو اتأكد من الاتصال', () => {
   const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  const client = readFileSync(new URL('../supabaseClient.ts', import.meta.url), 'utf8');
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
   assert.match(app, /functions\.invoke\('admin-create-accounts'/);
-  assert.match(app, /notDeployed && start === 0/);
-  assert.match(app, /غير منشورة على Supabase، فهنكمل بالطريقة الحالية/);
-  assert.match(app, /ما أعدناش المحاولة بالطريقة القديمة/);
+  assert.match(app, /انشر الدالة أو اتأكد من الاتصال/);
+  assert.doesNotMatch(app, /createAccountLegacy|createSignupClient|notDeployed/);
+  assert.doesNotMatch(client, /createSignupClient/);
+  assert.doesNotMatch(readme, /بتسقط للطريقة القديمة|حدود الـfallback/);
+  assert.match(readme, /لا يوجد مسار احتياطي/);
+});
+
+check('الفشل غير المؤكد يحتفظ بكلمة السر المتولدة في التقرير مع راجع الحساب', () => {
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /uncertain: true/);
+  assert.match(app, /uncertain\.push\(\{ \.\.\.r, note:/);
+  assert.match(app, /\.\.\.uncertain\.map\(r => \[r\.name, r\.email,[^\n]*r\.generated \? r\.password/);
+  assert.match(app, /غير مؤكد — راجع الحساب/);
+});
+
+check('سطر التوقيع في فوتر واحد لكل الصفحات ورابط LinkedIn في تاب جديد', () => {
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  assert.equal((app.match(/<SiteFooter \/>/g) || []).length, 2);
+  assert.equal((app.match(/creditLine/g) || []).length, 1);
+  assert.match(app, /معمولة بواسطة <a href="https:\/\/www\.linkedin\.com\/in\/abdelrahman-%D9%90mustafa\/" target="_blank" rel="noreferrer">عبدالرحمن مصطفى عبدالرازق<\/a>/);
 });
 
 console.log(`\n${passed}/${passed} اختبار ناجح`);
