@@ -3,7 +3,8 @@
 -- ----------------------------------------------------------------------------
 -- شغّل الملف ده مرة واحدة في Supabase Dashboard → SQL Editor → Run
 -- على قاعدة البيانات الحالية (بعد schema.sql). آمن على البيانات الحالية
--- وآمن لإعادة التشغيل (idempotent).
+-- وآمن لإعادة التشغيل: backfill مواد الفرق أول مرة فقط (علامة في
+-- app_meta) فلا يعيد مواد حذفها المسؤول ولا يلغي استبعادات الطلاب.
 --
 -- النموذج:
 --   * الفرقة = البرنامج + السنة (1=الأولى … 4=الرابعة).
@@ -68,17 +69,40 @@ revoke all on function public.check_cohort_subject_program() from public, anon, 
 -- ----------------------------------------------------------------------------
 
 -- مواد الفرق الابتدائية من مستوى كل مادة الحالي (المستوى الأول = الفرقة الأولى…)
-insert into public.cohort_subjects (program, cohort, subject_id)
-select s.program,
-       case s.level
-         when 'المستوى الأول' then 1
-         when 'المستوى الثاني' then 2
-         when 'المستوى الثالث' then 3
-         when 'المستوى الرابع' then 4
-       end,
-       s.id
-from public.subjects s
-on conflict do nothing;
+-- أول تشغيل فقط: لو cohort_subjects فيها أي صفوف أصلًا (المسؤول حدد
+-- مواد الفرق أو حذف منها) لا نعيد إضافة أي مادة حذفها، وعلامة
+-- cohorts_backfill_applied في app_meta تمنع إعادة البذرة حتى لو حذف
+-- المسؤول كل المواد الافتراضية لاحقًا.
+create table if not exists public.app_meta (
+  key text primary key,
+  value text not null default '',
+  created_at timestamptz not null default now()
+);
+alter table public.app_meta enable row level security;
+do $backfill$
+begin
+  if exists (select 1 from public.app_meta where key = 'cohorts_backfill_applied') then
+    return;
+  end if;
+  if not exists (select 1 from public.cohort_subjects) then
+    insert into public.cohort_subjects (program, cohort, subject_id)
+    select s.program,
+           case s.level
+             when 'المستوى الأول' then 1
+             when 'المستوى الثاني' then 2
+             when 'المستوى الثالث' then 3
+             when 'المستوى الرابع' then 4
+           end,
+           s.id
+    from public.subjects s
+    where s.level in ('المستوى الأول', 'المستوى الثاني', 'المستوى الثالث', 'المستوى الرابع')
+    on conflict do nothing;
+  end if;
+  insert into public.app_meta (key, value)
+  values ('cohorts_backfill_applied', 'done')
+  on conflict (key) do nothing;
+end;
+$backfill$;
 
 -- فرقة الطلاب الحاليين تُستنتج من مستوى أغلب موادهم المسجلة (لو لسه فاضية)
 update public.profiles p

@@ -835,7 +835,7 @@ language plpgsql stable security definer set search_path = public as $$
 declare
   v_attempt public.quiz_attempts%rowtype;
 begin
-  if public.app_role() <> 'student' then
+  if coalesce(public.app_role() <> 'student', true) then
     raise exception 'تفاصيل الإجابات للطالب صاحب المحاولة فقط';
   end if;
   select * into v_attempt

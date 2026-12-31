@@ -11,7 +11,8 @@
 --     ولا يرى أي بيانات قبل موافقة المسؤول (RLS).
 --   * RLS مفعّلة على كل الجداول: المسؤول يدير الكل، الدكتور مواده فقط،
 --     الطالب مواده ودرجاته فقط.
---   * الفرق: الفرقة = البرنامج + السنة (1..4). المسؤول يحدد مواد كل فرقة
+--   * البرامج والفرق يديرها المسؤول بالكامل من لوحته (إضافة/تعديل/حذف)،
+--     والفرق داخل كل برنامج ليست أربعًا ثابتة. المسؤول يحدد مواد كل فرقة
 --     في cohort_subjects. الطالب عند التسجيل يختار برنامجه وفرقته فتظهر
 --     له مواد فرقته الافتراضية معلّمة، ويقدر يزود مواد من برنامجه أو
 --     يشيل من الافتراضية؛ اختياره النهائي يظهر للمسؤول، وعند الموافقة
@@ -19,7 +20,10 @@
 --     excluded_subject_ids) ∪ الإضافية في student_subjects. المسؤول
 --     يقدر يعدّل مواد أي طالب لاحقًا من لوحته.
 --     (قاعدة بيانات قائمة؟ شغّل migration-cohorts.sql ثم
---      migration-signup-subjects.sql بدل الملف ده.)
+--      migration-signup-subjects.sql ثم migration-full-control.sql ثم
+--      migration-security-fixes.sql بدل الملف ده.)
+--   * حذف برنامج/فرقة/مادة ممنوع عند وجود روابط مرتبطة، فلا تضيع
+--     حسابات أو محاضرات أو كويزات أو درجات بصمت.
 --   * إجابات الكويز الصحيحة (quiz_questions.correct_index) لا تصل للطالب
 --     أبدًا: لا توجد policy قراءة للطالب على quiz_questions، والأسئلة
 --     تُجلب بـRPC بدون الإجابة، والتصحيح يتم على السيرفر بـRPC submit_quiz.
@@ -33,21 +37,37 @@
 -- الجداول
 -- ----------------------------------------------------------------------------
 
+create table if not exists public.programs (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (char_length(trim(name)) between 1 and 160),
+  faculty_name text check (faculty_name is null or char_length(trim(faculty_name)) between 1 and 160),
+  description text not null default '' check (char_length(description) <= 600),
+  sort_order int not null default 0 check (sort_order >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.cohorts (
+  id uuid primary key default gen_random_uuid(),
+  program_id uuid not null,
+  name text not null check (char_length(trim(name)) between 1 and 100),
+  cohort_number int check (cohort_number is null or cohort_number between 1 and 50),
+  sort_order int not null default 0 check (sort_order >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   email text not null unique check (email = lower(email) and position('@' in email) > 1 and char_length(email) <= 254),
   name text not null check (char_length(trim(name)) between 1 and 100),
   role text not null default 'student' check (role in ('admin', 'doctor', 'student')),
   status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
-  program text check (program is null or program in (
-    'تكنولوجيا الصناعات الخشبية',
-    'تكنولوجيا التصنيع الغذائي',
-    'تكنولوجيا خدمات السياحة والسفر',
-    'تكنولوجيا الخدمات الفندقية',
-    'تكنولوجيا الأغذية والمشروبات'
-  )),
-  -- فرقة الطالب (1=الأولى … 4=الرابعة) مع برنامجه تحدد مواد فرقته
-  cohort smallint check (cohort between 1 and 4),
+  program_id uuid references public.programs (id) on delete restrict,
+  cohort_id uuid references public.cohorts (id) on delete restrict,
+  -- أعمدة قديمة متزامنة تلقائيًا للتوافق الخلفي؛ IDs هي المرجع
+  program text,
+  cohort int,
   -- المواد النهائية اللي اختارها الطالب عند التسجيل (طلب معلق فقط؛
   -- تُفرّغ عند الموافقة بعد تحويلها لمواد فعلية)
   requested_subject_ids uuid[] not null default '{}'
@@ -64,14 +84,9 @@ create table if not exists public.subjects (
   id uuid primary key default gen_random_uuid(),
   code text not null unique check (code ~ '^[A-Z0-9_-]{2,24}$'),
   name text not null check (char_length(trim(name)) between 1 and 160),
-  program text not null check (program in (
-    'تكنولوجيا الصناعات الخشبية',
-    'تكنولوجيا التصنيع الغذائي',
-    'تكنولوجيا خدمات السياحة والسفر',
-    'تكنولوجيا الخدمات الفندقية',
-    'تكنولوجيا الأغذية والمشروبات'
-  )),
-  level text not null check (level in ('المستوى الأول', 'المستوى الثاني', 'المستوى الثالث', 'المستوى الرابع')),
+  program_id uuid not null references public.programs (id) on delete restrict,
+  program text not null,
+  level text not null default 'عام' check (char_length(trim(level)) between 1 and 100),
   created_at timestamptz not null default now()
 );
 
@@ -85,17 +100,13 @@ create table if not exists public.doctor_subjects (
 -- مواد كل فرقة (البرنامج + السنة)، يديرها المسؤول وينعكس تعديلها
 -- فورًا على كل طلاب الفرقة.
 create table if not exists public.cohort_subjects (
-  program text not null check (program in (
-    'تكنولوجيا الصناعات الخشبية',
-    'تكنولوجيا التصنيع الغذائي',
-    'تكنولوجيا خدمات السياحة والسفر',
-    'تكنولوجيا الخدمات الفندقية',
-    'تكنولوجيا الأغذية والمشروبات'
-  )),
-  cohort smallint not null check (cohort between 1 and 4),
+  cohort_id uuid not null references public.cohorts (id) on delete restrict,
   subject_id uuid not null references public.subjects (id) on delete cascade,
+  -- أعمدة قديمة متزامنة تلقائيًا للتوافق الخلفي
+  program text not null,
+  cohort int,
   created_at timestamptz not null default now(),
-  primary key (program, cohort, subject_id)
+  primary key (cohort_id, subject_id)
 );
 
 -- مواد إضافية لطالب معين فوق مواد فرقته: زودها هو عند التسجيل أو
@@ -168,17 +179,135 @@ create index if not exists idx_attempts_student on public.quiz_attempts (student
 create index if not exists idx_profiles_role_status on public.profiles (role, status);
 create index if not exists idx_cohort_subjects_subject on public.cohort_subjects (subject_id);
 create index if not exists idx_profiles_program_cohort on public.profiles (program, cohort);
+create unique index if not exists idx_programs_name_unique
+  on public.programs (lower(trim(name)));
+create unique index if not exists idx_cohorts_program_name_unique
+  on public.cohorts (program_id, lower(trim(name)));
+create unique index if not exists idx_cohorts_program_number_unique
+  on public.cohorts (program_id, cohort_number)
+  where cohort_number is not null;
+create index if not exists idx_cohorts_program_sort
+  on public.cohorts (program_id, sort_order, cohort_number);
+create index if not exists idx_profiles_program_cohort_ids
+  on public.profiles (program_id, cohort_id);
+create index if not exists idx_subjects_program_id
+  on public.subjects (program_id);
+create index if not exists idx_cohort_subjects_cohort_id
+  on public.cohort_subjects (cohort_id);
 
--- مادة الفرقة لازم تكون من نفس برنامج الفرقة.
+-- مزامنة IDs مع الأعمدة القديمة + التحقق من الترابط + حماية الحذف
+create or replace function public.sync_profile_program_cohort()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_program public.programs%rowtype;
+  v_cohort public.cohorts%rowtype;
+begin
+  if new.cohort_id is not null then
+    select * into v_cohort from public.cohorts where id = new.cohort_id;
+    if not found then raise exception 'الفرقة غير موجودة'; end if;
+    if new.program_id is not null and new.program_id <> v_cohort.program_id then
+      raise exception 'الفرقة لا تنتمي إلى البرنامج المختار';
+    end if;
+    new.program_id := v_cohort.program_id;
+  elsif new.program_id is null and nullif(trim(coalesce(new.program, '')), '') is not null then
+    select * into v_program from public.programs
+    where lower(trim(name)) = lower(trim(new.program));
+    if not found then raise exception 'البرنامج غير موجود: %', new.program; end if;
+    new.program_id := v_program.id;
+    if new.cohort is not null then
+      select * into v_cohort from public.cohorts
+      where program_id = new.program_id and cohort_number = new.cohort;
+      if found then new.cohort_id := v_cohort.id; end if;
+    end if;
+  end if;
+
+  if new.program_id is not null then
+    select * into v_program from public.programs where id = new.program_id;
+    if not found then raise exception 'البرنامج غير موجود'; end if;
+    new.program := v_program.name;
+  else
+    new.program := null;
+  end if;
+
+  if new.cohort_id is not null then
+    select * into v_cohort from public.cohorts where id = new.cohort_id;
+    new.cohort := v_cohort.cohort_number;
+  elsif new.program_id is null then
+    new.cohort := null;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists profiles_program_cohort_sync on public.profiles;
+create trigger profiles_program_cohort_sync
+  before insert or update on public.profiles
+  for each row execute function public.sync_profile_program_cohort();
+
+create or replace function public.sync_subject_program()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_program public.programs%rowtype;
+begin
+  if new.program_id is null and nullif(trim(coalesce(new.program, '')), '') is not null then
+    select * into v_program from public.programs
+    where lower(trim(name)) = lower(trim(new.program));
+    if not found then raise exception 'البرنامج غير موجود: %', new.program; end if;
+    new.program_id := v_program.id;
+  end if;
+  if new.program_id is null then
+    raise exception 'لازم تختار برنامج المادة';
+  end if;
+  select * into v_program from public.programs where id = new.program_id;
+  if not found then raise exception 'البرنامج غير موجود'; end if;
+  if tg_op = 'UPDATE' and old.program_id is distinct from new.program_id and (
+    exists (select 1 from public.cohort_subjects where subject_id = old.id)
+    or exists (
+      select 1 from public.profiles
+      where old.id = any (requested_subject_ids)
+         or old.id = any (excluded_subject_ids)
+    )
+  ) then
+    raise exception 'لا يمكن نقل المادة لبرنامج آخر وهي مرتبطة بمواد فرقة أو طلبات/استبعادات طلاب — شيل الروابط الأول';
+  end if;
+  new.program := v_program.name;
+  new.level := nullif(trim(coalesce(new.level, '')), '');
+  if new.level is null then new.level := 'عام'; end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists subjects_program_sync on public.subjects;
+create trigger subjects_program_sync
+  before insert or update on public.subjects
+  for each row execute function public.sync_subject_program();
+
 create or replace function public.check_cohort_subject_program()
 returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_cohort public.cohorts%rowtype;
+  v_program public.programs%rowtype;
 begin
+  if new.cohort_id is null then
+    select c.* into v_cohort
+    from public.programs p
+    join public.cohorts c on c.program_id = p.id and c.cohort_number = new.cohort
+    where lower(trim(p.name)) = lower(trim(coalesce(new.program, '')));
+    if not found then raise exception 'الفرقة غير موجودة'; end if;
+    new.cohort_id := v_cohort.id;
+  else
+    select * into v_cohort from public.cohorts where id = new.cohort_id;
+    if not found then raise exception 'الفرقة غير موجودة'; end if;
+  end if;
   if not exists (
     select 1 from public.subjects s
-    where s.id = new.subject_id and s.program = new.program
+    where s.id = new.subject_id and s.program_id = v_cohort.program_id
   ) then
     raise exception 'المادة ليست من برنامج هذه الفرقة';
   end if;
+  select * into v_program from public.programs where id = v_cohort.program_id;
+  new.program := v_program.name;
+  new.cohort := v_cohort.cohort_number;
   return new;
 end;
 $$;
@@ -187,6 +316,150 @@ drop trigger if exists cohort_subjects_program_check on public.cohort_subjects;
 create trigger cohort_subjects_program_check
   before insert or update on public.cohort_subjects
   for each row execute function public.check_cohort_subject_program();
+
+-- إعادة تسمية البرنامج/الفرقة تنعكس على الأعمدة القديمة المتزامنة
+create or replace function public.sync_program_rename()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  new.name := trim(new.name);
+  new.faculty_name := nullif(trim(coalesce(new.faculty_name, '')), '');
+  return new;
+end;
+$$;
+
+drop trigger if exists programs_rename_sync on public.programs;
+create trigger programs_rename_sync
+  before insert or update on public.programs
+  for each row execute function public.sync_program_rename();
+
+create or replace function public.sync_program_rename_after()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if old.name is distinct from new.name then
+    update public.subjects set program = new.name where program_id = new.id;
+    update public.profiles set program = new.name where program_id = new.id;
+    update public.cohort_subjects cs set program = new.name
+    from public.cohorts c
+    where cs.cohort_id = c.id and c.program_id = new.id;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists programs_rename_sync_after on public.programs;
+create trigger programs_rename_sync_after
+  after update on public.programs
+  for each row execute function public.sync_program_rename_after();
+
+create or replace function public.guard_cohort_change()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  new.name := trim(new.name);
+  if tg_op = 'UPDATE' and old.program_id is distinct from new.program_id and (
+    exists (select 1 from public.profiles where cohort_id = old.id)
+    or exists (select 1 from public.cohort_subjects where cohort_id = old.id)
+  ) then
+    raise exception 'لا يمكن نقل الفرقة لبرنامج آخر وهي مرتبطة بطلاب أو مواد افتراضية — شيل الروابط الأول';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists cohorts_change_guard on public.cohorts;
+create trigger cohorts_change_guard
+  before insert or update on public.cohorts
+  for each row execute function public.guard_cohort_change();
+
+create or replace function public.sync_cohort_number_after()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if old.cohort_number is distinct from new.cohort_number then
+    update public.profiles set cohort = new.cohort_number where cohort_id = new.id;
+    update public.cohort_subjects set cohort = new.cohort_number where cohort_id = new.id;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists cohorts_number_sync_after on public.cohorts;
+create trigger cohorts_number_sync_after
+  after update on public.cohorts
+  for each row execute function public.sync_cohort_number_after();
+
+-- ----------------------------------------------------------------------------
+-- حماية الحذف عند وجود روابط
+-- ----------------------------------------------------------------------------
+
+create or replace function public.guard_program_delete()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_cohorts int; v_subjects int; v_profiles int;
+begin
+  select count(*) into v_cohorts from public.cohorts where program_id = old.id;
+  select count(*) into v_subjects from public.subjects where program_id = old.id;
+  select count(*) into v_profiles from public.profiles where program_id = old.id;
+  if v_cohorts + v_subjects + v_profiles > 0 then
+    raise exception 'لا يمكن حذف البرنامج «%»: مرتبط بـ % فرقة و% مادة و% حساب — انقل أو احذف الروابط الأول',
+      old.name, v_cohorts, v_subjects, v_profiles;
+  end if;
+  return old;
+end;
+$$;
+
+drop trigger if exists programs_delete_guard on public.programs;
+create trigger programs_delete_guard
+  before delete on public.programs
+  for each row execute function public.guard_program_delete();
+
+create or replace function public.guard_cohort_delete()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_profiles int; v_subjects int;
+begin
+  select count(*) into v_profiles from public.profiles where cohort_id = old.id;
+  select count(*) into v_subjects from public.cohort_subjects where cohort_id = old.id;
+  if v_profiles + v_subjects > 0 then
+    raise exception 'لا يمكن حذف الفرقة «%»: مرتبطة بـ % حساب و% مادة افتراضية — انقل الطلاب وشيل المواد الافتراضية الأول',
+      old.name, v_profiles, v_subjects;
+  end if;
+  return old;
+end;
+$$;
+
+drop trigger if exists cohorts_delete_guard on public.cohorts;
+create trigger cohorts_delete_guard
+  before delete on public.cohorts
+  for each row execute function public.guard_cohort_delete();
+
+create or replace function public.guard_subject_delete()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_lectures int; v_quizzes int; v_doctors int; v_students int; v_cohorts int; v_requests int; v_attempts int;
+begin
+  select count(*) into v_lectures from public.lectures where subject_id = old.id;
+  select count(*) into v_quizzes from public.quizzes where subject_id = old.id;
+  select count(*) into v_doctors from public.doctor_subjects where subject_id = old.id;
+  select count(*) into v_students from public.student_subjects where subject_id = old.id;
+  select count(*) into v_cohorts from public.cohort_subjects where subject_id = old.id;
+  select count(*) into v_requests from public.profiles
+  where old.id = any (requested_subject_ids)
+     or old.id = any (excluded_subject_ids);
+  select count(*) into v_attempts
+  from public.quiz_attempts a
+  join public.quizzes q on q.id = a.quiz_id
+  where q.subject_id = old.id;
+  if v_lectures + v_quizzes + v_doctors + v_students + v_cohorts + v_requests + v_attempts > 0 then
+    raise exception 'لا يمكن حذف المادة «%»: مرتبطة بـ % محاضرة و% كويز و% محاولة/درجة طالب و% دكتور و% طالب إضافي و% فرقة و% طلب/استبعاد — شيل الروابط الأول (حذف المادة كان هيمسح درجات الطلاب)',
+      old.name, v_lectures, v_quizzes, v_attempts, v_doctors, v_students, v_cohorts, v_requests;
+  end if;
+  return old;
+end;
+$$;
+
+drop trigger if exists subjects_delete_guard on public.subjects;
+create trigger subjects_delete_guard
+  before delete on public.subjects
+  for each row execute function public.guard_subject_delete();
 
 -- ----------------------------------------------------------------------------
 -- دوال مساعدة للصلاحيات (security definer لتجنّب recursion في RLS)
@@ -204,16 +477,31 @@ $$;
 
 create or replace function public.teaches(p_subject_id uuid)
 returns boolean language sql stable security definer set search_path = public as $$
-  select public.app_role() = 'doctor' and exists (
-    select 1 from public.doctor_subjects
-    where doctor_id = auth.uid() and subject_id = p_subject_id
+  -- coalesce(..., false) أساسية: app_role() ترجع null لغير المعتمد
+  -- (pending/rejected)، وnull في شروط PL/pgSQL (if not ...) لا تُعامل
+  -- كـfalse فكان الدكتور المرفوض يقدر ينشئ كويزات ويقرأ الأسئلة.
+  select coalesce(
+    exists (
+      select 1 from public.profiles me
+      where me.id = auth.uid() and me.role = 'doctor' and me.status = 'approved'
+    )
+    and exists (
+      select 1 from public.doctor_subjects
+      where doctor_id = auth.uid() and subject_id = p_subject_id
+    ),
+    false
   )
 $$;
 
 -- المواد الفعلية للطالب = (مواد فرقته − المستبعدة) ∪ مواده الإضافية.
 create or replace function public.enrolled(p_subject_id uuid)
 returns boolean language sql stable security definer set search_path = public as $$
-  select coalesce(public.app_role() = 'student' and (
+  select coalesce(
+    exists (
+      select 1 from public.profiles me2
+      where me2.id = auth.uid() and me2.role = 'student' and me2.status = 'approved'
+    )
+    and (
     exists (
       select 1 from public.student_subjects
       where student_id = auth.uid() and subject_id = p_subject_id
@@ -221,8 +509,7 @@ returns boolean language sql stable security definer set search_path = public as
     or exists (
       select 1
       from public.profiles me
-      join public.cohort_subjects cs
-        on cs.program = me.program and cs.cohort = me.cohort
+      join public.cohort_subjects cs on cs.cohort_id = me.cohort_id
       where me.id = auth.uid()
         and cs.subject_id = p_subject_id
         and not (p_subject_id = any (me.excluded_subject_ids))
@@ -242,28 +529,48 @@ create or replace function public.handle_new_user()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
   v_name text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'name', '')), '');
-  v_program text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'program', '')), '');
-  v_cohort smallint := null;
+  v_program_id uuid := null;
+  v_cohort_id uuid := null;
   v_requested uuid[] := '{}';
 begin
-  if v_program is not null and v_program not in (
-    'تكنولوجيا الصناعات الخشبية', 'تكنولوجيا التصنيع الغذائي',
-    'تكنولوجيا خدمات السياحة والسفر', 'تكنولوجيا الخدمات الفندقية',
-    'تكنولوجيا الأغذية والمشروبات'
-  ) then
-    v_program := null;
-  end if;
-  -- الطالب يختار فرقته فتظهر له موادها الافتراضية، ويقدر يزود أو
-  -- يشيل منها؛ اختياره النهائي يتحفظ هنا لمراجعة المسؤول.
   begin
-    v_cohort := (new.raw_user_meta_data ->> 'cohort')::smallint;
-    if v_cohort not between 1 and 4 then
-      v_cohort := null;
-    end if;
-  exception when others then
-    v_cohort := null;
+    v_cohort_id := nullif(new.raw_user_meta_data ->> 'cohort_id', '')::uuid;
+  exception when others then v_cohort_id := null;
   end;
-  if v_program is not null
+  begin
+    v_program_id := nullif(new.raw_user_meta_data ->> 'program_id', '')::uuid;
+  exception when others then v_program_id := null;
+  end;
+
+  if v_cohort_id is not null then
+    select program_id into v_program_id from public.cohorts where id = v_cohort_id;
+    if not found then
+      v_cohort_id := null;
+      v_program_id := null;
+    end if;
+  end if;
+
+  -- توافق خلفي مع metadata القديمة program + cohort
+  if v_program_id is null then
+    select id into v_program_id from public.programs
+    where lower(trim(name)) = lower(trim(coalesce(new.raw_user_meta_data ->> 'program', '')));
+  end if;
+  if v_cohort_id is null and v_program_id is not null then
+    begin
+      select id into v_cohort_id from public.cohorts
+      where program_id = v_program_id
+        and cohort_number = (new.raw_user_meta_data ->> 'cohort')::int;
+    exception when others then v_cohort_id := null;
+    end;
+  end if;
+  if v_program_id is not null and not exists (
+    select 1 from public.programs where id = v_program_id
+  ) then
+    v_program_id := null;
+    v_cohort_id := null;
+  end if;
+
+  if v_program_id is not null
      and jsonb_typeof(new.raw_user_meta_data -> 'subject_ids') = 'array' then
     select coalesce(array_agg(s.id), '{}')
     into v_requested
@@ -274,17 +581,20 @@ begin
       limit 50
     ) picked
     join public.subjects s
-      on s.id = picked.raw_id::uuid and s.program = v_program;
+      on s.id = picked.raw_id::uuid and s.program_id = v_program_id;
   end if;
-  insert into public.profiles (id, email, name, role, status, program, cohort, requested_subject_ids)
+
+  insert into public.profiles (
+    id, email, name, role, status, program_id, cohort_id, requested_subject_ids
+  )
   values (
     new.id,
     lower(new.email),
     left(coalesce(v_name, split_part(new.email, '@', 1)), 100),
     'student',
     'pending',
-    v_program,
-    v_cohort,
+    v_program_id,
+    v_cohort_id,
     v_requested
   )
   on conflict (id) do nothing;
@@ -309,10 +619,20 @@ drop trigger if exists profiles_touch on public.profiles;
 create trigger profiles_touch before update on public.profiles
   for each row execute function public.touch_updated_at();
 
+drop trigger if exists programs_touch on public.programs;
+create trigger programs_touch before update on public.programs
+  for each row execute function public.touch_updated_at();
+drop trigger if exists cohorts_touch on public.cohorts;
+create trigger cohorts_touch before update on public.cohorts
+  for each row execute function public.touch_updated_at();
+
+
 -- ----------------------------------------------------------------------------
 -- RLS
 -- ----------------------------------------------------------------------------
 
+alter table public.programs enable row level security;
+alter table public.cohorts enable row level security;
 alter table public.profiles enable row level security;
 alter table public.subjects enable row level security;
 alter table public.doctor_subjects enable row level security;
@@ -322,6 +642,22 @@ alter table public.lectures enable row level security;
 alter table public.quizzes enable row level security;
 alter table public.quiz_questions enable row level security;
 alter table public.quiz_attempts enable row level security;
+
+-- programs/cohorts: عامة القراءة لنموذج التسجيل، والإدارة للمسؤول فقط
+drop policy if exists programs_select on public.programs;
+create policy programs_select on public.programs
+  for select to anon, authenticated using (true);
+drop policy if exists programs_admin_write on public.programs;
+create policy programs_admin_write on public.programs
+  for all to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+drop policy if exists cohorts_select on public.cohorts;
+create policy cohorts_select on public.cohorts
+  for select to anon, authenticated using (true);
+drop policy if exists cohorts_admin_write on public.cohorts;
+create policy cohorts_admin_write on public.cohorts
+  for all to authenticated
+  using (public.is_admin()) with check (public.is_admin());
 
 -- profiles: صاحب الحساب يرى نفسه (حتى لو pending لعرض حالة الطلب)،
 -- المسؤول يرى ويدير الكل، الدكتور يرى طلاب مواده فقط (لعرض الدرجات).
@@ -344,8 +680,7 @@ create policy profiles_select on public.profiles for select to authenticated usi
           or exists (
             select 1 from public.cohort_subjects cs
             where cs.subject_id = ds.subject_id
-              and cs.program = profiles.program
-              and cs.cohort = profiles.cohort
+              and cs.cohort_id = profiles.cohort_id
               and not (ds.subject_id = any (profiles.excluded_subject_ids))
           )
         )
@@ -394,7 +729,7 @@ create policy student_subjects_admin_write on public.student_subjects for all to
 
 -- cohort_subjects: يقرأها أي مستخدم معتمد (الطالب يحتاجها لعرض مواد
 -- فرقته)، ويديرها المسؤول فقط. نموذج التسجيل قبل الدخول يجيب مواد
--- فرقة معينة بـRPC get_cohort_subject_ids فقط.
+-- فرقة معينة بـRPC get_cohort_subject_ids(cohort_id) فقط.
 drop policy if exists cohort_subjects_select on public.cohort_subjects;
 create policy cohort_subjects_select on public.cohort_subjects for select to authenticated using (
   public.app_role() is not null
@@ -485,12 +820,26 @@ create policy quiz_attempts_select on public.quiz_attempts for select to authent
 -- ----------------------------------------------------------------------------
 
 -- مواد فرقة معينة لنموذج التسجيل قبل الدخول (anon) — ids فقط.
+create or replace function public.get_cohort_subject_ids(p_cohort_id uuid)
+returns table (subject_id uuid)
+language sql stable security definer set search_path = public as $$
+  select cs.subject_id
+  from public.cohort_subjects cs
+  where cs.cohort_id = p_cohort_id
+$$;
+
+revoke all on function public.get_cohort_subject_ids(uuid) from public;
+grant execute on function public.get_cohort_subject_ids(uuid) to anon, authenticated;
+
+-- النسخة القديمة تفضل شغالة للتوافق الخلفي
 create or replace function public.get_cohort_subject_ids(p_program text, p_cohort int)
 returns table (subject_id uuid)
 language sql stable security definer set search_path = public as $$
   select cs.subject_id
   from public.cohort_subjects cs
-  where cs.program = p_program and cs.cohort = p_cohort
+  join public.cohorts c on c.id = cs.cohort_id
+  join public.programs p on p.id = c.program_id
+  where p.name = p_program and c.cohort_number = p_cohort
 $$;
 
 revoke all on function public.get_cohort_subject_ids(text, int) from public;
@@ -503,8 +852,8 @@ returns void
 language plpgsql security definer set search_path = public as $$
 declare
   v_profile public.profiles%rowtype;
-  v_program text;
-  v_cohort smallint;
+  v_program_id uuid;
+  v_cohort_id uuid;
   v_selected uuid[];
   v_defaults uuid[];
 begin
@@ -512,33 +861,46 @@ begin
     raise exception 'الموافقة على طلبات التسجيل للمسؤول فقط';
   end if;
   select * into v_profile from public.profiles where id = p_student_id;
-  if not found or v_profile.role <> 'student' or v_profile.status <> 'pending' then
-    raise exception 'طلب التسجيل غير موجود أو سبق البت فيه';
+  if not found or v_profile.role <> 'student' or v_profile.status not in ('pending', 'rejected') then
+    raise exception 'طلب التسجيل غير موجود أو سبق اعتماده';
   end if;
-  v_program := coalesce(
-    v_profile.program,
-    (select s.program from public.subjects s
+
+  v_program_id := coalesce(
+    v_profile.program_id,
+    (select s.program_id from public.subjects s
      where s.id = any (v_profile.requested_subject_ids) limit 1),
-    'تكنولوجيا الصناعات الخشبية'
+    (select id from public.programs order by sort_order, created_at limit 1)
   );
-  v_cohort := coalesce(v_profile.cohort, 1);
+  if v_program_id is null then
+    raise exception 'لا يوجد أي برنامج في المنصة — ضيف برنامجًا الأول';
+  end if;
+
+  v_cohort_id := v_profile.cohort_id;
+  if v_cohort_id is null or not exists (
+    select 1 from public.cohorts
+    where id = v_cohort_id and program_id = v_program_id
+  ) then
+    select id into v_cohort_id from public.cohorts
+    where program_id = v_program_id
+    order by (cohort_number is null), cohort_number, sort_order, created_at
+    limit 1;
+  end if;
+  if v_cohort_id is null then
+    raise exception 'لا توجد أي فرقة لهذا البرنامج — ضيف فرقة الأول';
+  end if;
 
   select coalesce(array_agg(cs.subject_id), '{}') into v_defaults
   from public.cohort_subjects cs
-  where cs.program = v_program and cs.cohort = v_cohort;
+  where cs.cohort_id = v_cohort_id;
 
-  -- الاختيار النهائي: مواد حقيقية من برنامج الطالب فقط.
-  -- طلب قديم بلا اختيار (قبل الميزة) يأخذ مواد فرقته الافتراضية.
   select coalesce(array_agg(s.id), '{}') into v_selected
   from public.subjects s
   where s.id = any (v_profile.requested_subject_ids)
-    and s.program = v_program;
+    and s.program_id = v_program_id;
   if cardinality(v_profile.requested_subject_ids) = 0 then
     v_selected := v_defaults;
   end if;
 
-  -- الإضافية فوق الافتراضية في student_subjects (استبدال كامل لضمان
-  -- أن النتيجة هي الاختيار النهائي بالضبط).
   delete from public.student_subjects where student_id = p_student_id;
   insert into public.student_subjects (student_id, subject_id)
   select p_student_id, sid
@@ -549,12 +911,9 @@ begin
   update public.profiles
   set role = 'student',
       status = 'approved',
-      program = v_program,
-      cohort = v_cohort,
+      program_id = v_program_id,
+      cohort_id = v_cohort_id,
       requested_subject_ids = '{}',
-      -- الافتراضية اللي شالها الطالب تفضل مستبعدة حتى لو مواد الفرقة
-      -- اتغيرت بعد طلبه؛ أي مادة افتراضية جديدة لم يخترها تُستبعد أيضًا
-      -- عشان مواده تفضل هي اللي وافق عليها المسؤول بالضبط.
       excluded_subject_ids = coalesce(
         (select array_agg(d) from unnest(v_defaults) as d
          where not (d = any (v_selected))),
@@ -592,12 +951,10 @@ begin
   end if;
   v_is_default := exists (
     select 1 from public.cohort_subjects cs
-    where cs.program = v_profile.program
-      and cs.cohort = v_profile.cohort
+    where cs.cohort_id = v_profile.cohort_id
       and cs.subject_id = p_subject_id
   );
   if p_enrolled then
-    -- شيلها من المستبعدة، ولو مش افتراضية ضيفها كإضافية.
     update public.profiles
     set excluded_subject_ids = array_remove(excluded_subject_ids, p_subject_id)
     where id = p_student_id;
@@ -623,8 +980,70 @@ begin
   end if;
 end;
 $$;
+
+revoke all on function
+  public.sync_profile_program_cohort(),
+  public.sync_subject_program(),
+  public.sync_program_rename(),
+  public.sync_program_rename_after(),
+  public.sync_cohort_number_after(),
+  public.guard_cohort_change(),
+  public.guard_program_delete(),
+  public.guard_cohort_delete(),
+  public.guard_subject_delete(),
+  public.check_cohort_subject_program(),
+  public.handle_new_user()
+  from public, anon, authenticated;
+revoke all on function public.enrolled(uuid) from public, anon;
+grant execute on function public.enrolled(uuid) to authenticated;
+revoke all on function public.approve_registration(uuid) from public, anon;
+grant execute on function public.approve_registration(uuid) to authenticated;
 revoke all on function public.set_student_subject(uuid, uuid, boolean) from public, anon;
 grant execute on function public.set_student_subject(uuid, uuid, boolean) to authenticated;
+
+revoke all on function public.set_student_subject(uuid, uuid, boolean) from public, anon;
+grant execute on function public.set_student_subject(uuid, uuid, boolean) to authenticated;
+
+-- تفاصيل إجابات الطالب بعد التسليم فقط: لا تصل الإجابات الصحيحة قبل
+-- وجود محاولة مسجلة باسمه، ولا يرى محاولات غيره.
+create or replace function public.get_my_quiz_result(p_quiz_id uuid)
+returns table (
+  "position" int,
+  text text,
+  options text[],
+  student_answer int,
+  correct_index int,
+  points int,
+  earned_points int
+)
+language plpgsql stable security definer set search_path = public as $$
+declare
+  v_attempt public.quiz_attempts%rowtype;
+begin
+  if coalesce(public.app_role() <> 'student', true) then
+    raise exception 'تفاصيل الإجابات للطالب صاحب المحاولة فقط';
+  end if;
+  select * into v_attempt
+  from public.quiz_attempts
+  where quiz_id = p_quiz_id and student_id = auth.uid();
+  if not found then
+    raise exception 'لا توجد محاولة مسجلة لك في هذا الكويز';
+  end if;
+  return query
+    select q.position, q.text, q.options,
+           v_attempt.answers[q.position + 1],
+           q.correct_index, q.points,
+           case when v_attempt.answers[q.position + 1] = q.correct_index
+                then q.points else 0 end
+    from public.quiz_questions q
+    where q.quiz_id = p_quiz_id
+    order by q.position;
+end;
+$$;
+
+revoke all on function public.get_my_quiz_result(uuid) from public, anon;
+grant execute on function public.get_my_quiz_result(uuid) to authenticated;
+
 
 -- أسئلة الكويز للطالب بدون الإجابات الصحيحة.
 create or replace function public.get_quiz_questions(p_quiz_id uuid)
@@ -659,7 +1078,7 @@ declare
   v_total int := 0;
   v_count int := 0;
 begin
-  if public.app_role() <> 'student' then
+  if coalesce(public.app_role() <> 'student', true) then
     raise exception 'تسليم الكويز للطلاب المعتمدين فقط';
   end if;
   select * into v_quiz from public.quizzes where id = p_quiz_id;
@@ -669,7 +1088,7 @@ begin
   if not public.enrolled(v_quiz.subject_id) then
     raise exception 'أنت غير مسجل في مادة هذا الكويز';
   end if;
-  if v_quiz.due is not null and v_quiz.due < current_date then
+  if v_quiz.due is not null and v_quiz.due < (now() at time zone 'Africa/Cairo')::date then
     raise exception 'انتهى موعد تسليم هذا الكويز';
   end if;
   select count(*), coalesce(sum(points), 0) into v_count, v_total
@@ -757,40 +1176,140 @@ revoke all on function public.get_quiz_questions(uuid), public.submit_quiz(uuid,
 grant execute on function public.get_quiz_questions(uuid), public.submit_quiz(uuid, int[]), public.create_quiz(uuid, text, date, jsonb) to authenticated;
 
 
+-- حذف حساب مستخدم نهائيًا: profile + حساب الدخول في auth.users،
+-- فيتحرر البريد ويقدر يسجل من جديد. للمسؤول المعتمد فقط، ولا يحذف
+-- نفسه ولا مسؤولًا آخر. security definer لأن حذف auth.users يحتاج
+-- صلاحيات مالك الدالة (postgres في SQL Editor) — لا service_role
+-- في الواجهة. حذف auth.users ي cascade على profiles وارتباطاتها.
+create or replace function public.admin_delete_user(p_user_id uuid)
+returns void
+language plpgsql security definer set search_path = public, auth as $$
+declare
+  v_target public.profiles%rowtype;
+begin
+  if not public.is_admin() then
+    raise exception 'حذف الحسابات للمسؤول فقط';
+  end if;
+  if p_user_id = auth.uid() then
+    raise exception 'لا يمكنك حذف حسابك بنفسك';
+  end if;
+  select * into v_target from public.profiles where id = p_user_id;
+  if not found then
+    raise exception 'الحساب غير موجود';
+  end if;
+  if v_target.role = 'admin' then
+    raise exception 'لا يمكن حذف حساب مسؤول من المنصة';
+  end if;
+  delete from auth.users where id = p_user_id;
+  -- لو حساب الدخول كان محذوفًا أصلًا من اللوحة، احذف الـprofile الباقي
+  delete from public.profiles where id = p_user_id;
+end;
+$$;
+
+revoke all on function public.admin_delete_user(uuid) from public, anon;
+grant execute on function public.admin_delete_user(uuid) to authenticated;
+
+
 -- صلاحيات الجداول (RLS هي اللي بتحدد الصفوف فعليًا)
-grant select on public.subjects to anon, authenticated;
+grant select on public.programs, public.cohorts, public.subjects to anon, authenticated;
+grant insert, update, delete on public.programs, public.cohorts to authenticated;
 grant select, insert, update, delete on
   public.profiles, public.subjects, public.doctor_subjects, public.student_subjects,
   public.cohort_subjects,
   public.lectures, public.quizzes, public.quiz_questions, public.quiz_attempts
   to authenticated;
-revoke all on function public.handle_new_user(), public.touch_updated_at(), public.check_cohort_subject_program() from public, anon, authenticated;
+revoke all on function
+  public.handle_new_user(), public.touch_updated_at(),
+  public.sync_profile_program_cohort(), public.sync_subject_program(),
+  public.sync_program_rename(), public.sync_program_rename_after(),
+  public.guard_cohort_change(), public.sync_cohort_number_after(),
+  public.guard_program_delete(), public.guard_cohort_delete(),
+  public.guard_subject_delete(), public.check_cohort_subject_program()
+  from public, anon, authenticated;
 
 -- ----------------------------------------------------------------------------
--- Seed: مواد البرامج الخمسة (نفس مواد النموذج)
+-- Seed: البرامج الخمسة وفرقها الأربع وموادها الابتدائية — أول تركيب فقط.
+-- علامة seed_applied في app_meta تمنع إعادة البذرة عند إعادة تشغيل
+-- الملف، فلا تعود برامج/فرق/مواد افتراضية حذفها المسؤول، ولا تُلغى
+-- استبعادات مواد الطلاب. لو القاعدة فيها بيانات أصلًا (برامج/مواد/
+-- حسابات) لا تُبذر أي حاجة وتُسجل العلامة فقط.
 -- ----------------------------------------------------------------------------
 
-insert into public.subjects (code, name, program, level) values
+create table if not exists public.app_meta (
+  key text primary key,
+  value text not null default '',
+  created_at timestamptz not null default now()
+);
+alter table public.app_meta enable row level security;
+drop policy if exists app_meta_admin on public.app_meta;
+create policy app_meta_admin on public.app_meta for all to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+revoke all on public.app_meta from public, anon;
+grant select, insert, update, delete on public.app_meta to authenticated;
+
+do $seed$
+begin
+  if exists (select 1 from public.app_meta where key = 'seed_applied') then
+    return;
+  end if;
+  if exists (select 1 from public.programs)
+     or exists (select 1 from public.subjects)
+     or exists (select 1 from public.profiles)
+     or exists (select 1 from public.cohort_subjects) then
+    insert into public.app_meta (key, value) values ('seed_applied', 'existing-db')
+    on conflict (key) do nothing;
+    return;
+  end if;
+
+insert into public.programs (name, faculty_name, description, sort_order) values
+  ('تكنولوجيا الصناعات الخشبية', 'كلية تكنولوجيا الصناعة والطاقة', 'برامج تطبيقية تربط الدراسة بالورش والمعامل وخطوط الإنتاج.', 1),
+  ('تكنولوجيا التصنيع الغذائي', 'كلية تكنولوجيا الصناعة والطاقة', 'برامج تطبيقية تربط الدراسة بالورش والمعامل وخطوط الإنتاج.', 2),
+  ('تكنولوجيا خدمات السياحة والسفر', 'كلية تكنولوجيا الخدمات الفندقية والسياحية', 'برامج مهنية في الضيافة والسياحة في قلب الأقصر.', 3),
+  ('تكنولوجيا الخدمات الفندقية', 'كلية تكنولوجيا الخدمات الفندقية والسياحية', 'برامج مهنية في الضيافة والسياحة في قلب الأقصر.', 4),
+  ('تكنولوجيا الأغذية والمشروبات', 'كلية تكنولوجيا الخدمات الفندقية والسياحية', 'برامج مهنية في الضيافة والسياحة في قلب الأقصر.', 5)
+on conflict do nothing;
+
+insert into public.cohorts (program_id, name, cohort_number, sort_order)
+select p.id, v.name, v.cohort_number, v.cohort_number
+from public.programs p
+cross join (values
+  ('الفرقة الأولى', 1), ('الفرقة الثانية', 2),
+  ('الفرقة الثالثة', 3), ('الفرقة الرابعة', 4)
+) as v(name, cohort_number)
+on conflict do nothing;
+
+insert into public.subjects (code, name, program_id, program, level)
+select v.code, v.name, p.id, p.name, v.level
+from (values
   ('WOOD101', 'مقدمة في تكنولوجيا الأخشاب', 'تكنولوجيا الصناعات الخشبية', 'المستوى الأول'),
   ('WOOD201', 'خواص الأخشاب واختبارات الجودة', 'تكنولوجيا الصناعات الخشبية', 'المستوى الثاني'),
   ('TOUR101', 'مدخل إلى صناعة السياحة', 'تكنولوجيا خدمات السياحة والسفر', 'المستوى الأول'),
   ('FOOD101', 'أساسيات التصنيع الغذائي', 'تكنولوجيا التصنيع الغذائي', 'المستوى الأول'),
   ('HOTEL201', 'إدارة المكاتب الأمامية', 'تكنولوجيا الخدمات الفندقية', 'المستوى الثاني'),
   ('FB301', 'تشغيل الأغذية والمشروبات', 'تكنولوجيا الأغذية والمشروبات', 'المستوى الثالث')
+) as v(code, name, program, level)
+join public.programs p on p.name = v.program
 on conflict (code) do nothing;
 
 -- مواد الفرق الابتدائية من مستوى كل مادة (المسؤول يعدّلها من لوحته)
-insert into public.cohort_subjects (program, cohort, subject_id)
-select s.program,
-       case s.level
-         when 'المستوى الأول' then 1
-         when 'المستوى الثاني' then 2
-         when 'المستوى الثالث' then 3
-         when 'المستوى الرابع' then 4
-       end,
-       s.id
+insert into public.cohort_subjects (cohort_id, subject_id, program, cohort)
+select c.id, s.id, p.name, c.cohort_number
 from public.subjects s
+join public.programs p on p.id = s.program_id
+join public.cohorts c
+  on c.program_id = p.id
+ and c.cohort_number = case s.level
+       when 'المستوى الأول' then 1
+       when 'المستوى الثاني' then 2
+       when 'المستوى الثالث' then 3
+       when 'المستوى الرابع' then 4
+     end
 on conflict do nothing;
+
+  insert into public.app_meta (key, value) values ('seed_applied', 'fresh-install')
+  on conflict (key) do nothing;
+end;
+$seed$;
 
 -- ----------------------------------------------------------------------------
 -- أول مسؤول (Bootstrap) — خطوات يدوية مرة واحدة:
