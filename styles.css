@@ -101,7 +101,7 @@ input:focus,select:focus{outline:2px solid var(--gold2);border-color:transparent
 .demoBox{border-top:1px dashed var(--line);padding-top:16px;display:grid;gap:8px;font-size:14px}
 .demoBox button{font:inherit;text-align:right;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:10px 14px;cursor:pointer;font-weight:700;color:var(--wine)}
 .demoBox button:hover{border-color:var(--gold)}
-.toast{position:fixed;bottom:26px;inset-inline-start:50%;transform:translateX(50%);background:var(--wine);color:#fff;font-weight:800;padding:14px 28px;border-radius:8px;z-index:50;box-shadow:0 14px 34px rgba(0,0,0,.25)}
+.toast{position:fixed;bottom:26px;inset-inline-start:50%;transform:translateX(50%);background:var(--wine);color:#fff;font-weight:800;padding:14px 28px;border-radius:8px;z-index:50;box-shadow:0 14px 34px rgba(0,0,0,.25);max-width:calc(100vw - 32px);box-sizing:border-box;text-align:center;overflow-wrap:anywhere}
 @media(max-width:700px){.formGrid,.checkGrid{grid-template-columns:1fr}}
 .loginNote{text-align:center;font-size:13px}
 .fileBtn{display:inline-block;cursor:pointer}
