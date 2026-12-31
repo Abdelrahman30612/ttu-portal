@@ -11,6 +11,11 @@
 --     ولا يرى أي بيانات قبل موافقة المسؤول (RLS).
 --   * RLS مفعّلة على كل الجداول: المسؤول يدير الكل، الدكتور مواده فقط،
 --     الطالب مواده ودرجاته فقط.
+--   * الفرق: الفرقة = البرنامج + السنة (1..4). المسؤول يحدد مواد كل فرقة
+--     في cohort_subjects، والطالب عند التسجيل يختار برنامجه وفرقته بس
+--     فتظهر له مواد فرقته بعد الموافقة. student_subjects للمواد الإضافية
+--     اللي شايلها طالب معين من فرقة تانية ويحددها المسؤول.
+--     (قاعدة بيانات قائمة؟ شغّل supabase/migration-cohorts.sql بدل الملف ده.)
 --   * إجابات الكويز الصحيحة (quiz_questions.correct_index) لا تصل للطالب
 --     أبدًا: لا توجد policy قراءة للطالب على quiz_questions، والأسئلة
 --     تُجلب بـRPC بدون الإجابة، والتصحيح يتم على السيرفر بـRPC submit_quiz.
@@ -37,7 +42,9 @@ create table if not exists public.profiles (
     'تكنولوجيا الخدمات الفندقية',
     'تكنولوجيا الأغذية والمشروبات'
   )),
-  -- مواد طلبها الطالب عند التسجيل الذاتي، تُنقل إلى student_subjects عند الموافقة
+  -- فرقة الطالب (1=الأولى … 4=الرابعة) مع برنامجه تحدد مواد فرقته
+  cohort smallint check (cohort between 1 and 4),
+  -- عمود قديم (اختيار مواد عند التسجيل) — لم يعد يُستخدم، باقٍ للتوافق
   requested_subject_ids uuid[] not null default '{}',
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -65,6 +72,24 @@ create table if not exists public.doctor_subjects (
   primary key (doctor_id, subject_id)
 );
 
+-- مواد كل فرقة (البرنامج + السنة)، يديرها المسؤول وينعكس تعديلها
+-- فورًا على كل طلاب الفرقة.
+create table if not exists public.cohort_subjects (
+  program text not null check (program in (
+    'تكنولوجيا الصناعات الخشبية',
+    'تكنولوجيا التصنيع الغذائي',
+    'تكنولوجيا خدمات السياحة والسفر',
+    'تكنولوجيا الخدمات الفندقية',
+    'تكنولوجيا الأغذية والمشروبات'
+  )),
+  cohort smallint not null check (cohort between 1 and 4),
+  subject_id uuid not null references public.subjects (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (program, cohort, subject_id)
+);
+
+-- مواد إضافية لطالب معين (شايلها من فرقة تانية) يحددها المسؤول،
+-- وتظهر له مع مواد فرقته.
 create table if not exists public.student_subjects (
   student_id uuid not null references public.profiles (id) on delete cascade,
   subject_id uuid not null references public.subjects (id) on delete cascade,
@@ -131,6 +156,27 @@ create index if not exists idx_questions_quiz on public.quiz_questions (quiz_id,
 create index if not exists idx_attempts_quiz on public.quiz_attempts (quiz_id);
 create index if not exists idx_attempts_student on public.quiz_attempts (student_id);
 create index if not exists idx_profiles_role_status on public.profiles (role, status);
+create index if not exists idx_cohort_subjects_subject on public.cohort_subjects (subject_id);
+create index if not exists idx_profiles_program_cohort on public.profiles (program, cohort);
+
+-- مادة الفرقة لازم تكون من نفس برنامج الفرقة.
+create or replace function public.check_cohort_subject_program()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (
+    select 1 from public.subjects s
+    where s.id = new.subject_id and s.program = new.program
+  ) then
+    raise exception 'المادة ليست من برنامج هذه الفرقة';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists cohort_subjects_program_check on public.cohort_subjects;
+create trigger cohort_subjects_program_check
+  before insert or update on public.cohort_subjects
+  for each row execute function public.check_cohort_subject_program();
 
 -- ----------------------------------------------------------------------------
 -- دوال مساعدة للصلاحيات (security definer لتجنّب recursion في RLS)
@@ -154,12 +200,22 @@ returns boolean language sql stable security definer set search_path = public as
   )
 $$;
 
+-- المواد الفعلية للطالب = مواد فرقته ∪ مواده الإضافية (الشايلها).
 create or replace function public.enrolled(p_subject_id uuid)
 returns boolean language sql stable security definer set search_path = public as $$
-  select public.app_role() = 'student' and exists (
-    select 1 from public.student_subjects
-    where student_id = auth.uid() and subject_id = p_subject_id
-  )
+  select coalesce(public.app_role() = 'student' and (
+    exists (
+      select 1 from public.student_subjects
+      where student_id = auth.uid() and subject_id = p_subject_id
+    )
+    or exists (
+      select 1
+      from public.profiles me
+      join public.cohort_subjects cs
+        on cs.program = me.program and cs.cohort = me.cohort
+      where me.id = auth.uid() and cs.subject_id = p_subject_id
+    )
+  ), false)
 $$;
 
 revoke all on function public.app_role(), public.is_admin(), public.teaches(uuid), public.enrolled(uuid) from public, anon;
@@ -175,7 +231,7 @@ returns trigger language plpgsql security definer set search_path = public as $$
 declare
   v_name text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'name', '')), '');
   v_program text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'program', '')), '');
-  v_requested uuid[] := '{}';
+  v_cohort smallint := null;
 begin
   if v_program is not null and v_program not in (
     'تكنولوجيا الصناعات الخشبية', 'تكنولوجيا التصنيع الغذائي',
@@ -184,19 +240,17 @@ begin
   ) then
     v_program := null;
   end if;
+  -- الطالب يختار فرقته بس عند التسجيل (لا اختيار مواد)؛ مواد الفرقة
+  -- يحددها المسؤول وتظهر له تلقائيًا بعد الموافقة.
   begin
-    select coalesce(array_agg(s.id), '{}') into v_requested
-    from public.subjects s
-    where s.id = any (
-      select (jsonb_array_elements_text(
-        case when jsonb_typeof(new.raw_user_meta_data -> 'subject_ids') = 'array'
-             then new.raw_user_meta_data -> 'subject_ids' else '[]'::jsonb end
-      ))::uuid
-    );
+    v_cohort := (new.raw_user_meta_data ->> 'cohort')::smallint;
+    if v_cohort not between 1 and 4 then
+      v_cohort := null;
+    end if;
   exception when others then
-    v_requested := '{}';
+    v_cohort := null;
   end;
-  insert into public.profiles (id, email, name, role, status, program, requested_subject_ids)
+  insert into public.profiles (id, email, name, role, status, program, cohort, requested_subject_ids)
   values (
     new.id,
     lower(new.email),
@@ -204,7 +258,8 @@ begin
     'student',
     'pending',
     v_program,
-    v_requested
+    v_cohort,
+    '{}'
   )
   on conflict (id) do nothing;
   return new;
@@ -236,6 +291,7 @@ alter table public.profiles enable row level security;
 alter table public.subjects enable row level security;
 alter table public.doctor_subjects enable row level security;
 alter table public.student_subjects enable row level security;
+alter table public.cohort_subjects enable row level security;
 alter table public.lectures enable row level security;
 alter table public.quizzes enable row level security;
 alter table public.quiz_questions enable row level security;
@@ -250,10 +306,22 @@ create policy profiles_select on public.profiles for select to authenticated usi
   or (
     public.app_role() = 'doctor'
     and role = 'student'
+    and status = 'approved'
     and exists (
-      select 1 from public.student_subjects ss
-      join public.doctor_subjects ds on ds.subject_id = ss.subject_id
-      where ss.student_id = profiles.id and ds.doctor_id = auth.uid()
+      select 1 from public.doctor_subjects ds
+      where ds.doctor_id = auth.uid()
+        and (
+          exists (
+            select 1 from public.student_subjects ss
+            where ss.student_id = profiles.id and ss.subject_id = ds.subject_id
+          )
+          or exists (
+            select 1 from public.cohort_subjects cs
+            where cs.subject_id = ds.subject_id
+              and cs.program = profiles.program
+              and cs.cohort = profiles.cohort
+          )
+        )
     )
   )
 );
@@ -295,6 +363,17 @@ create policy student_subjects_select on public.student_subjects for select to a
 
 drop policy if exists student_subjects_admin_write on public.student_subjects;
 create policy student_subjects_admin_write on public.student_subjects for all to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+-- cohort_subjects: يقرأها أي مستخدم معتمد (الطالب يحتاجها لعرض مواد
+-- فرقته)، ويديرها المسؤول فقط.
+drop policy if exists cohort_subjects_select on public.cohort_subjects;
+create policy cohort_subjects_select on public.cohort_subjects for select to authenticated using (
+  public.app_role() is not null
+);
+
+drop policy if exists cohort_subjects_admin_write on public.cohort_subjects;
+create policy cohort_subjects_admin_write on public.cohort_subjects for all to authenticated
   using (public.is_admin()) with check (public.is_admin());
 
 -- lectures: يراها المسؤول ودكتور المادة وطلابها المسجلون؛ يديرها دكتور المادة.
@@ -512,9 +591,10 @@ grant execute on function public.get_quiz_questions(uuid), public.submit_quiz(uu
 grant select on public.subjects to anon, authenticated;
 grant select, insert, update, delete on
   public.profiles, public.subjects, public.doctor_subjects, public.student_subjects,
+  public.cohort_subjects,
   public.lectures, public.quizzes, public.quiz_questions, public.quiz_attempts
   to authenticated;
-revoke all on function public.handle_new_user(), public.touch_updated_at() from public, anon, authenticated;
+revoke all on function public.handle_new_user(), public.touch_updated_at(), public.check_cohort_subject_program() from public, anon, authenticated;
 
 -- ----------------------------------------------------------------------------
 -- Seed: مواد البرامج الخمسة (نفس مواد النموذج)
@@ -528,6 +608,19 @@ insert into public.subjects (code, name, program, level) values
   ('HOTEL201', 'إدارة المكاتب الأمامية', 'تكنولوجيا الخدمات الفندقية', 'المستوى الثاني'),
   ('FB301', 'تشغيل الأغذية والمشروبات', 'تكنولوجيا الأغذية والمشروبات', 'المستوى الثالث')
 on conflict (code) do nothing;
+
+-- مواد الفرق الابتدائية من مستوى كل مادة (المسؤول يعدّلها من لوحته)
+insert into public.cohort_subjects (program, cohort, subject_id)
+select s.program,
+       case s.level
+         when 'المستوى الأول' then 1
+         when 'المستوى الثاني' then 2
+         when 'المستوى الثالث' then 3
+         when 'المستوى الرابع' then 4
+       end,
+       s.id
+from public.subjects s
+on conflict do nothing;
 
 -- ----------------------------------------------------------------------------
 -- أول مسؤول (Bootstrap) — خطوات يدوية مرة واحدة:
