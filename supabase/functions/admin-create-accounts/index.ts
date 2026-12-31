@@ -82,6 +82,26 @@ async function createOne(
       : message);
   }
   const userId = created.user.id;
+  try {
+    return await finishCreatedAccount(service, account, base, userId);
+  } catch (e) {
+    // أي استثناء بعد إنشاء حساب الدخول = جزئي، عشان كلمة السر
+    // المتولدة ما تضيعش في التقرير والحساب موجود فعلًا
+    return partial(userId,
+      'اتعمل حساب الدخول لكن حصل خطأ أثناء اعتماده/ربط مواده: ' +
+      (e instanceof Error ? e.message : String(e)) +
+      ' — راجع الحساب من لوحة المسؤول قبل إعادة المحاولة');
+  }
+}
+
+async function finishCreatedAccount(
+  service: ServiceClient,
+  account: AccountInput,
+  base: { index: number; row?: number; email: string },
+  userId: string,
+): Promise<AccountResult> {
+  const partial = (id: string, reason: string): AccountResult =>
+    ({ ...base, status: 'partial', userId: id, reason });
 
   // الـtrigger بينشئ profile طالب pending؛ نرقّيه ونعتمده ونصفّر اختيار
   // مواد التسجيل/الاستبعادات عشان مواد الحساب تبقى اللي ربطناها بس.
