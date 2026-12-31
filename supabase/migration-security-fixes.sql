@@ -22,7 +22,23 @@
 --   6. app_meta + علامة seed_applied: إعادة تشغيل schema.sql أو
 --      migration-cohorts.sql بعد كده لا تعيد مواد/برامج حذفها
 --      المسؤول ولا تلغي استبعادات مواد الطلاب.
+--
+-- ⚠️ الملف ده كان آخر مرحلة وآمن لإعادة التشغيل، لكن بعد ترقية
+-- migration-faculties.sql (الكليتان + مادة لكل فرقة واحدة + فتح الدكتور
+-- لمادته) إعادة تشغيله ممنوعة: الحارس تحت بيوقف التنفيذ فورًا عشان ما
+-- يرجّعش guard_subject_delete القديمة. للترقية من حالتك الحالية شغّل
+-- migration-faculties.sql، ولو شغّلت الملف ده بالغلط بعدها شغّل
+-- migration-faculties.sql تاني عشان يرجّع الدوال الأحدث.
 -- ============================================================================
+
+do $$
+begin
+  if to_regclass('public.faculties') is not null
+     or to_regprocedure('public.doctor_search_students(uuid, text)') is not null
+     or to_regprocedure('public.set_subject_cohort(uuid, uuid)') is not null then
+    raise exception 'ممنوع إعادة تشغيل migration-security-fixes.sql: قاعدة البيانات مترقية لمرحلة الكليتين (migration-faculties.sql)، وإعادة تشغيله هترجّع دوال أقدم. لا تشغّله تاني — قاعدتك محدثة أصلًا، ولو كنت شغّلته بالغلط شغّل migration-faculties.sql بعده عشان يرجّع الدوال الأحدث.';
+  end if;
+end $$;
 
 begin;
 

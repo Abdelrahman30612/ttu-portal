@@ -11,17 +11,25 @@
 --     ولا يرى أي بيانات قبل موافقة المسؤول (RLS).
 --   * RLS مفعّلة على كل الجداول: المسؤول يدير الكل، الدكتور مواده فقط،
 --     الطالب مواده ودرجاته فقط.
+--   * كليتان فقط لا غير (faculties بـslot 1/2 وحراس إدخال/حذف): المسؤول
+--     يعدّل اسميهما ووصفيهما من لوحته، ومفيش إضافة كلية ثالثة ولا حذف.
+--     كل برنامج تابع لكلية من الكليتين (programs.faculty_id إجباري).
 --   * البرامج والفرق يديرها المسؤول بالكامل من لوحته (إضافة/تعديل/حذف)،
---     والفرق داخل كل برنامج ليست أربعًا ثابتة. المسؤول يحدد مواد كل فرقة
---     في cohort_subjects. الطالب عند التسجيل يختار برنامجه وفرقته فتظهر
---     له مواد فرقته الافتراضية معلّمة، ويقدر يزود مواد من برنامجه أو
---     يشيل من الافتراضية؛ اختياره النهائي يظهر للمسؤول، وعند الموافقة
---     يصبح مواده الفعلية بالضبط: (مواد فرقته − المستبعدة في
---     excluded_subject_ids) ∪ الإضافية في student_subjects. المسؤول
---     يقدر يعدّل مواد أي طالب لاحقًا من لوحته.
+--     والفرق داخل كل برنامج ليست أربعًا ثابتة. كل مادة لفرقة واحدة فقط
+--     من فرق برنامجها (subjects.cohort_id + unique على
+--     cohort_subjects.subject_id وحراس مزامنة)، والمسؤول يحدد مواد كل
+--     فرقة من تبويب المواد أو قسم مواد الفرق. الطالب عند التسجيل يختار
+--     كليته ثم برنامجه ثم فرقته فتظهر له مواد فرقته الافتراضية معلّمة،
+--     ويقدر يزود مواد من برنامجه أو يشيل من الافتراضية؛ اختياره النهائي
+--     يظهر للمسؤول، وعند الموافقة يصبح مواده الفعلية بالضبط: (مواد
+--     فرقته − المستبعدة في excluded_subject_ids) ∪ الإضافية في
+--     student_subjects. المسؤول يقدر يفتح أي مادة (حتى من فرقة تانية)
+--     لأي طالب لاحقًا، والدكتور يقدر يفتح مادته الممنوحة له لطالب
+--     معتمد ويغلقها من لوحته (بحث آمن بلا بريد).
 --     (قاعدة بيانات قائمة؟ شغّل migration-cohorts.sql ثم
 --      migration-signup-subjects.sql ثم migration-full-control.sql ثم
---      migration-security-fixes.sql بدل الملف ده.)
+--      migration-security-fixes.sql ثم migration-faculties.sql
+--      بالترتيب للأمام فقط بدل الملف ده.)
 --   * حذف برنامج/فرقة/مادة ممنوع عند وجود روابط مرتبطة، فلا تضيع
 --     حسابات أو محاضرات أو كويزات أو درجات بصمت.
 --   * إجابات الكويز الصحيحة (quiz_questions.correct_index) لا تصل للطالب
@@ -38,9 +46,22 @@
 -- الجداول
 -- ----------------------------------------------------------------------------
 
+-- كليتان فقط: slot 1 أو 2 وفريد، وحراس تحت تمنع الإضافة الثالثة والحذف.
+create table if not exists public.faculties (
+  id uuid primary key default gen_random_uuid(),
+  slot int not null unique check (slot in (1, 2)),
+  name text not null check (char_length(trim(name)) between 1 and 160),
+  description text not null default '' check (char_length(description) <= 600),
+  sort_order int not null default 0 check (sort_order >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
 create table if not exists public.programs (
   id uuid primary key default gen_random_uuid(),
   name text not null check (char_length(trim(name)) between 1 and 160),
+  faculty_id uuid references public.faculties (id) on delete restrict,
+  -- اسم الكلية متزامن تلقائيًا من faculties للتوافق الخلفي؛ faculty_id المرجع
   faculty_name text check (faculty_name is null or char_length(trim(faculty_name)) between 1 and 160),
   description text not null default '' check (char_length(description) <= 600),
   sort_order int not null default 0 check (sort_order >= 0),
@@ -87,6 +108,9 @@ create table if not exists public.subjects (
   name text not null check (char_length(trim(name)) between 1 and 160),
   program_id uuid not null references public.programs (id) on delete restrict,
   program text not null,
+  -- فرقة المادة الوحيدة (من فرق برنامجها). null لمواد قديمة لسه المسؤول
+  -- ما حددش فرقتها من تبويب المواد؛ الواجهة بتنبّه بعددها.
+  cohort_id uuid references public.cohorts (id) on delete restrict,
   level text not null default 'عام' check (char_length(trim(level)) between 1 and 100),
   created_at timestamptz not null default now()
 );
@@ -98,8 +122,8 @@ create table if not exists public.doctor_subjects (
   primary key (doctor_id, subject_id)
 );
 
--- مواد كل فرقة (البرنامج + السنة)، يديرها المسؤول وينعكس تعديلها
--- فورًا على كل طلاب الفرقة.
+-- مواد كل فرقة الافتراضية: مرآة subjects.cohort_id (مادة واحدة لفرقة
+-- واحدة فقط — unique على subject_id تحت)، وenrolled() بيشتغل عليها.
 create table if not exists public.cohort_subjects (
   cohort_id uuid not null references public.cohorts (id) on delete restrict,
   subject_id uuid not null references public.subjects (id) on delete cascade,
@@ -178,7 +202,8 @@ create index if not exists idx_questions_quiz on public.quiz_questions (quiz_id,
 create index if not exists idx_attempts_quiz on public.quiz_attempts (quiz_id);
 create index if not exists idx_attempts_student on public.quiz_attempts (student_id);
 create index if not exists idx_profiles_role_status on public.profiles (role, status);
-create index if not exists idx_cohort_subjects_subject on public.cohort_subjects (subject_id);
+create unique index if not exists idx_faculties_name_unique
+  on public.faculties (lower(trim(name)));
 create index if not exists idx_profiles_program_cohort on public.profiles (program, cohort);
 create unique index if not exists idx_programs_name_unique
   on public.programs (lower(trim(name)));
@@ -193,8 +218,123 @@ create index if not exists idx_profiles_program_cohort_ids
   on public.profiles (program_id, cohort_id);
 create index if not exists idx_subjects_program_id
   on public.subjects (program_id);
+create index if not exists idx_programs_faculty_id
+  on public.programs (faculty_id);
+create index if not exists idx_subjects_cohort_id
+  on public.subjects (cohort_id);
 create index if not exists idx_cohort_subjects_cohort_id
   on public.cohort_subjects (cohort_id);
+
+
+-- ترحيل آمن عند إعادة التشغيل على قاعدة قبل مرحلة الكليتين (نفس منطق
+-- migration-faculties.sql): أسماء كليات البرامج الحالية حتى اسمين تتحول
+-- لكليتين مربوطتين، وفرقة كل مادة من ربطها الوحيد الحالي. أكتر من
+-- اسمين أو مادة مربوطة بفرقتين بيوقف التنفيذ برسالة واضحة قبل أي تغيير
+-- فعلي في البيانات — صلّح من لوحة المسؤول وشغّل الملف تاني.
+alter table public.programs add column if not exists faculty_id uuid;
+alter table public.subjects add column if not exists cohort_id uuid;
+
+do $$
+declare
+  v_faculty_names int;
+  v_next_slot int;
+  v_row record;
+begin
+  if exists (select 1 from public.programs where faculty_id is null) then
+    select count(distinct lower(trim(faculty_name))) into v_faculty_names
+    from public.programs
+    where faculty_id is null
+      and nullif(trim(coalesce(faculty_name, '')), '') is not null;
+    if v_faculty_names > 2 then
+      raise exception 'فيه % اسم كلية مختلف في برامجك والمنصة فيها كليتان بس: وحّد حقل «الكلية» لاسمين فقط أو شغّل migration-faculties.sql بعد إصلاحها من لوحة المسؤول.', v_faculty_names;
+    end if;
+    if exists (select 1 from public.programs
+               where faculty_id is null
+                 and nullif(trim(coalesce(faculty_name, '')), '') is null) then
+      raise exception 'فيه برامج بلا اسم كلية: اكتب اسم كلية كل برنامج (واحدة من الكليتين) من تبويب «البرامج والفرق» أو شغّل migration-faculties.sql بعد إصلاحها.';
+    end if;
+  end if;
+  if exists (select 1 from public.cohort_subjects
+             group by subject_id having count(distinct cohort_id) > 1) then
+    raise exception 'فيه مواد مربوطة بأكتر من فرقة: سيب ربطًا واحدًا لكل مادة من قسم مواد الفرق أو شغّل migration-faculties.sql بعد إصلاحها.';
+  end if;
+
+  for v_row in
+    select trim(p.faculty_name) as name
+    from public.programs p
+    where p.faculty_id is null
+      and nullif(trim(coalesce(p.faculty_name, '')), '') is not null
+      and not exists (select 1 from public.faculties f
+                      where lower(trim(f.name)) = lower(trim(p.faculty_name)))
+    group by trim(p.faculty_name), lower(trim(p.faculty_name))
+    order by min(p.sort_order), trim(p.faculty_name)
+  loop
+    select coalesce(max(slot), 0) + 1 into v_next_slot from public.faculties;
+    if v_next_slot > 2 then
+      raise exception 'المنصة فيها كليتان بس ومفيش مكان لكلية «%».', v_row.name;
+    end if;
+    insert into public.faculties (slot, name, description, sort_order)
+    values (v_next_slot, v_row.name, '', v_next_slot)
+    on conflict do nothing;
+  end loop;
+
+  for v_row in
+    select * from (values
+      ('كلية تكنولوجيا الصناعة والطاقة', 'برامج تطبيقية تربط الدراسة بالورش والمعامل وخطوط الإنتاج.'),
+      ('كلية تكنولوجيا الخدمات الفندقية والسياحية', 'برامج مهنية في الضيافة والسياحة في قلب الأقصر.')
+    ) as d(name, description)
+  loop
+    exit when (select count(*) from public.faculties) >= 2;
+    if not exists (select 1 from public.faculties f
+                   where lower(trim(f.name)) = lower(trim(v_row.name))) then
+      select coalesce(max(slot), 0) + 1 into v_next_slot from public.faculties;
+      insert into public.faculties (slot, name, description, sort_order)
+      values (v_next_slot, v_row.name, v_row.description, v_next_slot)
+      on conflict do nothing;
+    end if;
+  end loop;
+
+  update public.programs p set faculty_id = f.id
+  from public.faculties f
+  where p.faculty_id is null
+    and lower(trim(f.name)) = lower(trim(coalesce(p.faculty_name, '')));
+  update public.programs p set faculty_name = f.name
+  from public.faculties f
+  where f.id = p.faculty_id and p.faculty_name is distinct from f.name;
+
+  update public.subjects s set cohort_id = cs.cohort_id
+  from public.cohort_subjects cs
+  where cs.subject_id = s.id and s.cohort_id is null;
+  insert into public.cohort_subjects (cohort_id, subject_id, program, cohort)
+  select s.cohort_id, s.id, p.name, c.cohort_number
+  from public.subjects s
+  join public.cohorts c on c.id = s.cohort_id
+  join public.programs p on p.id = s.program_id
+  where s.cohort_id is not null
+  on conflict (cohort_id, subject_id) do nothing;
+end $$;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'programs_faculty_id_fk') then
+    alter table public.programs
+      add constraint programs_faculty_id_fk
+      foreign key (faculty_id) references public.faculties (id) on delete restrict;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'subjects_cohort_id_fk') then
+    alter table public.subjects
+      add constraint subjects_cohort_id_fk
+      foreign key (cohort_id) references public.cohorts (id) on delete restrict;
+  end if;
+end $$;
+
+alter table public.programs alter column faculty_id set not null;
+
+-- قلب قاعدة «مادة لفرقة واحدة»: مستحيل ربط مادة بفرقتين (بعد فحص
+-- الروابط المتعددة فوق عشان رسالة الخطأ تبقى واضحة)
+drop index if exists public.idx_cohort_subjects_subject;
+create unique index if not exists idx_cohort_subjects_subject_unique
+  on public.cohort_subjects (subject_id);
 
 -- مزامنة IDs مع الأعمدة القديمة + التحقق من الترابط + حماية الحذف
 create or replace function public.sync_profile_program_cohort()
@@ -249,6 +389,7 @@ create or replace function public.sync_subject_program()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
   v_program public.programs%rowtype;
+  v_cohort public.cohorts%rowtype;
 begin
   if new.program_id is null and nullif(trim(coalesce(new.program, '')), '') is not null then
     select * into v_program from public.programs
@@ -261,15 +402,19 @@ begin
   end if;
   select * into v_program from public.programs where id = new.program_id;
   if not found then raise exception 'البرنامج غير موجود'; end if;
-  if tg_op = 'UPDATE' and old.program_id is distinct from new.program_id and (
-    exists (select 1 from public.cohort_subjects where subject_id = old.id)
-    or exists (
-      select 1 from public.profiles
-      where old.id = any (requested_subject_ids)
-         or old.id = any (excluded_subject_ids)
-    )
+  if new.cohort_id is not null then
+    select * into v_cohort from public.cohorts where id = new.cohort_id;
+    if not found then raise exception 'الفرقة غير موجودة'; end if;
+    if v_cohort.program_id <> new.program_id then
+      raise exception 'فرقة المادة لازم تكون من فرق برنامجها — اختر فرقة من برنامج «%»', v_program.name;
+    end if;
+  end if;
+  if tg_op = 'UPDATE' and old.program_id is distinct from new.program_id and exists (
+    select 1 from public.profiles
+    where old.id = any (requested_subject_ids)
+       or old.id = any (excluded_subject_ids)
   ) then
-    raise exception 'لا يمكن نقل المادة لبرنامج آخر وهي مرتبطة بمواد فرقة أو طلبات/استبعادات طلاب — شيل الروابط الأول';
+    raise exception 'لا يمكن نقل المادة لبرنامج آخر وهي مختارة في طلبات تسجيل أو استبعادات طلاب — شيل الروابط الأول';
   end if;
   new.program := v_program.name;
   new.level := nullif(trim(coalesce(new.level, '')), '');
@@ -288,6 +433,7 @@ returns trigger language plpgsql security definer set search_path = public as $$
 declare
   v_cohort public.cohorts%rowtype;
   v_program public.programs%rowtype;
+  v_subject public.subjects%rowtype;
 begin
   if new.cohort_id is null then
     select c.* into v_cohort
@@ -300,11 +446,16 @@ begin
     select * into v_cohort from public.cohorts where id = new.cohort_id;
     if not found then raise exception 'الفرقة غير موجودة'; end if;
   end if;
-  if not exists (
-    select 1 from public.subjects s
-    where s.id = new.subject_id and s.program_id = v_cohort.program_id
-  ) then
+  select * into v_subject from public.subjects where id = new.subject_id;
+  if not found then raise exception 'المادة غير موجودة'; end if;
+  if v_subject.program_id <> v_cohort.program_id then
     raise exception 'المادة ليست من برنامج هذه الفرقة';
+  end if;
+  if v_subject.cohort_id is null then
+    raise exception 'المادة «%» لسه ما اتحددتش فرقتها — حدد برنامجها وفرقتها من تبويب «المواد» الأول', v_subject.name;
+  end if;
+  if v_subject.cohort_id <> new.cohort_id then
+    raise exception 'المادة «%» مربوطة بفرقة تانية أصلًا ومادة واحدة لفرقة واحدة بس — انقلها من تبويب «المواد» لو عايز تغيّر فرقتها', v_subject.name;
   end if;
   select * into v_program from public.programs where id = v_cohort.program_id;
   new.program := v_program.name;
@@ -321,9 +472,21 @@ create trigger cohort_subjects_program_check
 -- إعادة تسمية البرنامج/الفرقة تنعكس على الأعمدة القديمة المتزامنة
 create or replace function public.sync_program_rename()
 returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  v_faculty public.faculties%rowtype;
 begin
   new.name := trim(new.name);
-  new.faculty_name := nullif(trim(coalesce(new.faculty_name, '')), '');
+  if new.faculty_id is null and nullif(trim(coalesce(new.faculty_name, '')), '') is not null then
+    select * into v_faculty from public.faculties
+    where lower(trim(name)) = lower(trim(new.faculty_name));
+    if found then new.faculty_id := v_faculty.id; end if;
+  end if;
+  if new.faculty_id is null then
+    raise exception 'لازم تختار كلية البرنامج — المنصة فيها كليتان بس';
+  end if;
+  select * into v_faculty from public.faculties where id = new.faculty_id;
+  if not found then raise exception 'الكلية غير موجودة'; end if;
+  new.faculty_name := v_faculty.name;
   return new;
 end;
 $$;
@@ -351,6 +514,93 @@ drop trigger if exists programs_rename_sync_after on public.programs;
 create trigger programs_rename_sync_after
   after update on public.programs
   for each row execute function public.sync_program_rename_after();
+
+-- الكليتان ثابتتان: لا كلية ثالثة ولا حذف، وإعادة التسمية تنعكس على البرامج
+create or replace function public.guard_faculty_insert()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if (select count(*) from public.faculties) >= 2 then
+    raise exception 'المنصة فيها كليتان ثابتتان بس — مفيش إضافة كلية ثالثة. عدّل اسم/وصف الكليتين الحاليتين من لوحة المسؤول.';
+  end if;
+  new.name := trim(new.name);
+  return new;
+end;
+$$;
+
+drop trigger if exists faculties_insert_guard on public.faculties;
+create trigger faculties_insert_guard
+  before insert on public.faculties
+  for each row execute function public.guard_faculty_insert();
+
+create or replace function public.guard_faculty_delete()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  raise exception 'الكليتان ثابتتان ومفيش حذف لأي كلية — عدّل اسمها أو وصفها من لوحة المسؤول بدل حذفها.';
+end;
+$$;
+
+drop trigger if exists faculties_delete_guard on public.faculties;
+create trigger faculties_delete_guard
+  before delete on public.faculties
+  for each row execute function public.guard_faculty_delete();
+
+create or replace function public.sync_faculty_rename_after()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if old.name is distinct from new.name then
+    update public.programs set faculty_name = new.name where faculty_id = new.id;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists faculties_rename_sync_after on public.faculties;
+create trigger faculties_rename_sync_after
+  after update on public.faculties
+  for each row execute function public.sync_faculty_rename_after();
+
+-- مرآة مواد الفرقة تتبع فرقة المادة الوحيدة، وفك الربط مباشرة ممنوع
+create or replace function public.sync_subject_cohort_link()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  delete from public.cohort_subjects
+  where subject_id = new.id
+    and cohort_id is distinct from new.cohort_id;
+  if new.cohort_id is not null then
+    insert into public.cohort_subjects (cohort_id, subject_id, program, cohort)
+    select new.cohort_id, new.id, p.name, c.cohort_number
+    from public.programs p, public.cohorts c
+    where p.id = new.program_id and c.id = new.cohort_id
+    on conflict (cohort_id, subject_id)
+    do update set program = excluded.program, cohort = excluded.cohort;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists subjects_cohort_link_sync on public.subjects;
+create trigger subjects_cohort_link_sync
+  after insert or update of cohort_id, program_id on public.subjects
+  for each row execute function public.sync_subject_cohort_link();
+
+create or replace function public.guard_cohort_subject_delete()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if exists (
+    select 1 from public.subjects s
+    where s.id = old.subject_id and s.cohort_id = old.cohort_id
+  ) then
+    raise exception 'لا يمكن فك ربط المادة عن فرقتها مباشرة — انقلها لفرقة تانية أو شيل فرقتها من تبويب «المواد» أو قسم مواد الفرق';
+  end if;
+  return old;
+end;
+$$;
+
+drop trigger if exists cohort_subjects_delete_guard on public.cohort_subjects;
+create trigger cohort_subjects_delete_guard
+  before delete on public.cohort_subjects
+  for each row execute function public.guard_cohort_subject_delete();
+
 
 create or replace function public.guard_cohort_change()
 returns trigger language plpgsql security definer set search_path = public as $$
@@ -415,13 +665,14 @@ create trigger programs_delete_guard
 create or replace function public.guard_cohort_delete()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
-  v_profiles int; v_subjects int;
+  v_profiles int; v_subjects int; v_owned int;
 begin
   select count(*) into v_profiles from public.profiles where cohort_id = old.id;
   select count(*) into v_subjects from public.cohort_subjects where cohort_id = old.id;
-  if v_profiles + v_subjects > 0 then
-    raise exception 'لا يمكن حذف الفرقة «%»: مرتبطة بـ % حساب و% مادة افتراضية — انقل الطلاب وشيل المواد الافتراضية الأول',
-      old.name, v_profiles, v_subjects;
+  select count(*) into v_owned from public.subjects where cohort_id = old.id;
+  if v_profiles + v_subjects + v_owned > 0 then
+    raise exception 'لا يمكن حذف الفرقة «%»: مرتبطة بـ % حساب و% مادة فرقتها هي — انقل الطلاب والمواد لفرقة تانية الأول',
+      old.name, v_profiles, greatest(v_subjects, v_owned);
   end if;
   return old;
 end;
@@ -435,13 +686,12 @@ create trigger cohorts_delete_guard
 create or replace function public.guard_subject_delete()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
-  v_lectures int; v_quizzes int; v_doctors int; v_students int; v_cohorts int; v_requests int; v_attempts int;
+  v_lectures int; v_quizzes int; v_doctors int; v_students int; v_requests int; v_attempts int;
 begin
   select count(*) into v_lectures from public.lectures where subject_id = old.id;
   select count(*) into v_quizzes from public.quizzes where subject_id = old.id;
   select count(*) into v_doctors from public.doctor_subjects where subject_id = old.id;
   select count(*) into v_students from public.student_subjects where subject_id = old.id;
-  select count(*) into v_cohorts from public.cohort_subjects where subject_id = old.id;
   select count(*) into v_requests from public.profiles
   where old.id = any (requested_subject_ids)
      or old.id = any (excluded_subject_ids);
@@ -449,9 +699,9 @@ begin
   from public.quiz_attempts a
   join public.quizzes q on q.id = a.quiz_id
   where q.subject_id = old.id;
-  if v_lectures + v_quizzes + v_doctors + v_students + v_cohorts + v_requests + v_attempts > 0 then
-    raise exception 'لا يمكن حذف المادة «%»: مرتبطة بـ % محاضرة و% كويز و% محاولة/درجة طالب و% دكتور و% طالب إضافي و% فرقة و% طلب/استبعاد — شيل الروابط الأول (حذف المادة كان هيمسح درجات الطلاب)',
-      old.name, v_lectures, v_quizzes, v_attempts, v_doctors, v_students, v_cohorts, v_requests;
+  if v_lectures + v_quizzes + v_doctors + v_students + v_requests + v_attempts > 0 then
+    raise exception 'لا يمكن حذف المادة «%»: مرتبطة بـ % محاضرة و% كويز و% محاولة/درجة طالب و% دكتور و% طالب إضافي و% طلب/استبعاد — شيل الروابط الأول (حذف المادة كان هيمسح درجات الطلاب)',
+      old.name, v_lectures, v_quizzes, v_attempts, v_doctors, v_students, v_requests;
   end if;
   return old;
 end;
@@ -620,6 +870,10 @@ drop trigger if exists profiles_touch on public.profiles;
 create trigger profiles_touch before update on public.profiles
   for each row execute function public.touch_updated_at();
 
+drop trigger if exists faculties_touch on public.faculties;
+create trigger faculties_touch before update on public.faculties
+  for each row execute function public.touch_updated_at();
+
 drop trigger if exists programs_touch on public.programs;
 create trigger programs_touch before update on public.programs
   for each row execute function public.touch_updated_at();
@@ -632,6 +886,7 @@ create trigger cohorts_touch before update on public.cohorts
 -- RLS
 -- ----------------------------------------------------------------------------
 
+alter table public.faculties enable row level security;
 alter table public.programs enable row level security;
 alter table public.cohorts enable row level security;
 alter table public.profiles enable row level security;
@@ -643,6 +898,19 @@ alter table public.lectures enable row level security;
 alter table public.quizzes enable row level security;
 alter table public.quiz_questions enable row level security;
 alter table public.quiz_attempts enable row level security;
+
+-- faculties: قراءة عامة (الرئيسية والتسجيل)، تعديل الاسم/الوصف للمسؤول
+-- فقط، ولا policy حذف إطلاقًا (الكليتان ثابتتان + حارس حذف).
+drop policy if exists faculties_select on public.faculties;
+create policy faculties_select on public.faculties
+  for select to anon, authenticated using (true);
+drop policy if exists faculties_admin_insert on public.faculties;
+create policy faculties_admin_insert on public.faculties
+  for insert to authenticated with check (public.is_admin());
+drop policy if exists faculties_admin_update on public.faculties;
+create policy faculties_admin_update on public.faculties
+  for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
 
 -- programs/cohorts: عامة القراءة لنموذج التسجيل، والإدارة للمسؤول فقط
 drop policy if exists programs_select on public.programs;
@@ -927,8 +1195,9 @@ $$;
 revoke all on function public.approve_registration(uuid) from public, anon;
 grant execute on function public.approve_registration(uuid) to authenticated;
 
--- تعديل المسؤول لمادة فعلية لطالب معين لاحقًا (إضافة/إزالة أيا كان
--- مصدر المادة: افتراضية من فرقته أو إضافية).
+-- فتح/إغلاق مادة فعلية لطالب معين (إضافة/إزالة أيا كان مصدر المادة:
+-- افتراضية من فرقته أو إضافية من فرقة تانية): المسؤول لأي مادة،
+-- والدكتور لمادته الممنوحة له فقط ولطالب معتمد.
 create or replace function public.set_student_subject(
   p_student_id uuid,
   p_subject_id uuid,
@@ -939,13 +1208,17 @@ language plpgsql security definer set search_path = public as $$
 declare
   v_profile public.profiles%rowtype;
   v_is_default boolean;
+  v_admin boolean := public.is_admin();
 begin
-  if not public.is_admin() then
-    raise exception 'تعديل مواد الطلاب للمسؤول فقط';
+  if not v_admin and not public.teaches(p_subject_id) then
+    raise exception 'فتح/إغلاق مادة لطالب للمسؤول أو دكتور المادة فقط';
   end if;
   select * into v_profile from public.profiles where id = p_student_id;
   if not found or v_profile.role <> 'student' then
     raise exception 'الطالب غير موجود';
+  end if;
+  if not v_admin and v_profile.status <> 'approved' then
+    raise exception 'الدكتور يقدر يفتح مادته لطالب معتمد بس';
   end if;
   if not exists (select 1 from public.subjects where id = p_subject_id) then
     raise exception 'المادة غير موجودة';
@@ -1002,8 +1275,148 @@ grant execute on function public.approve_registration(uuid) to authenticated;
 revoke all on function public.set_student_subject(uuid, uuid, boolean) from public, anon;
 grant execute on function public.set_student_subject(uuid, uuid, boolean) to authenticated;
 
-revoke all on function public.set_student_subject(uuid, uuid, boolean) from public, anon;
-grant execute on function public.set_student_subject(uuid, uuid, boolean) to authenticated;
+-- تحديد فرقة المادة الوحيدة (مسؤول) + حذف مادة بفك فرقتها أولًا +
+-- بحث/قائمة طلاب مادة الدكتور (اسم/برنامج/فرقة/حالة فقط، بلا بريد)
+create or replace function public.set_subject_cohort(
+  p_subject_id uuid,
+  p_cohort_id uuid
+)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_subject public.subjects%rowtype;
+  v_cohort public.cohorts%rowtype;
+begin
+  if not public.is_admin() then
+    raise exception 'تحديد فرقة المادة للمسؤول فقط';
+  end if;
+  select * into v_subject from public.subjects where id = p_subject_id;
+  if not found then raise exception 'المادة غير موجودة'; end if;
+  if p_cohort_id is not null then
+    select * into v_cohort from public.cohorts where id = p_cohort_id;
+    if not found then raise exception 'الفرقة غير موجودة'; end if;
+    if v_cohort.program_id <> v_subject.program_id then
+      raise exception 'فرقة المادة لازم تكون من فرق برنامجها';
+    end if;
+  end if;
+  update public.subjects set cohort_id = p_cohort_id where id = p_subject_id;
+end;
+$$;
+
+create or replace function public.delete_subject(p_subject_id uuid)
+returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then
+    raise exception 'حذف المواد للمسؤول فقط';
+  end if;
+  if not exists (select 1 from public.subjects where id = p_subject_id) then
+    raise exception 'المادة غير موجودة';
+  end if;
+  update public.subjects set cohort_id = null where id = p_subject_id;
+  delete from public.subjects where id = p_subject_id;
+end;
+$$;
+
+create or replace function public.doctor_search_students(
+  p_subject_id uuid,
+  p_query text
+)
+returns table (
+  student_id uuid,
+  name text,
+  program_name text,
+  cohort_name text,
+  cohort_number int,
+  enrolled boolean,
+  is_default boolean,
+  is_extra boolean,
+  is_excluded boolean
+)
+language plpgsql stable security definer set search_path = public as $$
+declare
+  v_query text := trim(coalesce(p_query, ''));
+  v_pattern text;
+begin
+  if not public.teaches(p_subject_id) then
+    raise exception 'البحث عن طلاب لمادة للدكتور صاحب المادة فقط';
+  end if;
+  if char_length(v_query) < 2 then
+    raise exception 'اكتب حرفين على الأقل للبحث عن طالب';
+  end if;
+  v_pattern := '%' || replace(replace(replace(v_query, '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  return query
+    select p.id, p.name, pr.name, c.name, c.cohort_number,
+      (ss.student_id is not null
+        or (cs.subject_id is not null
+            and not (p_subject_id = any (p.excluded_subject_ids)))),
+      cs.subject_id is not null,
+      ss.student_id is not null,
+      p_subject_id = any (p.excluded_subject_ids)
+    from public.profiles p
+    left join public.programs pr on pr.id = p.program_id
+    left join public.cohorts c on c.id = p.cohort_id
+    left join public.student_subjects ss
+      on ss.student_id = p.id and ss.subject_id = p_subject_id
+    left join public.cohort_subjects cs
+      on cs.cohort_id = p.cohort_id and cs.subject_id = p_subject_id
+    where p.role = 'student' and p.status = 'approved'
+      and (p.name ilike v_pattern escape '\' or p.email ilike v_pattern escape '\')
+    order by p.name, p.id
+    limit 20;
+end;
+$$;
+
+create or replace function public.doctor_subject_students(p_subject_id uuid)
+returns table (
+  student_id uuid,
+  name text,
+  program_name text,
+  cohort_name text,
+  cohort_number int,
+  enrolled boolean,
+  is_default boolean,
+  is_extra boolean,
+  is_excluded boolean
+)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.teaches(p_subject_id) then
+    raise exception 'قائمة طلاب مادة للدكتور صاحب المادة فقط';
+  end if;
+  return query
+    select p.id, p.name, pr.name, c.name, c.cohort_number,
+      true,
+      cs.subject_id is not null,
+      ss.student_id is not null,
+      false
+    from public.profiles p
+    left join public.programs pr on pr.id = p.program_id
+    left join public.cohorts c on c.id = p.cohort_id
+    left join public.student_subjects ss
+      on ss.student_id = p.id and ss.subject_id = p_subject_id
+    left join public.cohort_subjects cs
+      on cs.cohort_id = p.cohort_id and cs.subject_id = p_subject_id
+    where p.role = 'student' and p.status = 'approved'
+      and (ss.student_id is not null
+        or (cs.subject_id is not null
+            and not (p_subject_id = any (p.excluded_subject_ids))))
+    order by p.name, p.id;
+end;
+$$;
+
+revoke all on function
+  public.set_subject_cohort(uuid, uuid),
+  public.delete_subject(uuid),
+  public.doctor_search_students(uuid, text),
+  public.doctor_subject_students(uuid)
+  from public, anon;
+grant execute on function
+  public.set_subject_cohort(uuid, uuid),
+  public.delete_subject(uuid),
+  public.doctor_search_students(uuid, text),
+  public.doctor_subject_students(uuid)
+  to authenticated;
 
 -- تفاصيل إجابات الطالب بعد التسليم فقط: لا تصل الإجابات الصحيحة قبل
 -- وجود محاولة مسجلة باسمه، ولا يرى محاولات غيره.
@@ -1212,7 +1625,9 @@ grant execute on function public.admin_delete_user(uuid) to authenticated;
 
 
 -- صلاحيات الجداول (RLS هي اللي بتحدد الصفوف فعليًا)
-grant select on public.programs, public.cohorts, public.subjects to anon, authenticated;
+grant select on public.faculties, public.programs, public.cohorts, public.subjects to anon, authenticated;
+grant insert, update on public.faculties to authenticated;
+revoke delete on public.faculties from anon, authenticated;
 grant insert, update, delete on public.programs, public.cohorts to authenticated;
 grant select, insert, update, delete on
   public.profiles, public.subjects, public.doctor_subjects, public.student_subjects,
@@ -1225,7 +1640,10 @@ revoke all on function
   public.sync_program_rename(), public.sync_program_rename_after(),
   public.guard_cohort_change(), public.sync_cohort_number_after(),
   public.guard_program_delete(), public.guard_cohort_delete(),
-  public.guard_subject_delete(), public.check_cohort_subject_program()
+  public.guard_subject_delete(), public.check_cohort_subject_program(),
+  public.guard_faculty_insert(), public.guard_faculty_delete(),
+  public.sync_faculty_rename_after(), public.sync_subject_cohort_link(),
+  public.guard_cohort_subject_delete()
   from public, anon, authenticated;
 
 -- ----------------------------------------------------------------------------
@@ -1279,8 +1697,8 @@ cross join (values
 ) as v(name, cohort_number)
 on conflict do nothing;
 
-insert into public.subjects (code, name, program_id, program, level)
-select v.code, v.name, p.id, p.name, v.level
+insert into public.subjects (code, name, program_id, program, cohort_id, level)
+select v.code, v.name, p.id, p.name, c.id, v.level
 from (values
   ('WOOD101', 'مقدمة في تكنولوجيا الأخشاب', 'تكنولوجيا الصناعات الخشبية', 'المستوى الأول'),
   ('WOOD201', 'خواص الأخشاب واختبارات الجودة', 'تكنولوجيا الصناعات الخشبية', 'المستوى الثاني'),
@@ -1290,9 +1708,17 @@ from (values
   ('FB301', 'تشغيل الأغذية والمشروبات', 'تكنولوجيا الأغذية والمشروبات', 'المستوى الثالث')
 ) as v(code, name, program, level)
 join public.programs p on p.name = v.program
+left join public.cohorts c
+  on c.program_id = p.id
+ and c.cohort_number = case v.level
+       when 'المستوى الأول' then 1
+       when 'المستوى الثاني' then 2
+       when 'المستوى الثالث' then 3
+       when 'المستوى الرابع' then 4
+     end
 on conflict (code) do nothing;
 
--- مواد الفرق الابتدائية من مستوى كل مادة (المسؤول يعدّلها من لوحته)
+-- مرآة مواد الفرق الابتدائية (اتعملت أصلًا بtrigger مزامنة فرقة المادة)
 insert into public.cohort_subjects (cohort_id, subject_id, program, cohort)
 select c.id, s.id, p.name, c.cohort_number
 from public.subjects s
@@ -1311,6 +1737,9 @@ on conflict do nothing;
   on conflict (key) do nothing;
 end;
 $seed$;
+
+insert into public.app_meta (key, value) values ('faculties_applied', 'schema')
+on conflict (key) do nothing;
 
 -- ----------------------------------------------------------------------------
 -- أول مسؤول (Bootstrap) — خطوات يدوية مرة واحدة:
