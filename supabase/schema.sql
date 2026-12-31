@@ -12,10 +12,14 @@
 --   * RLS مفعّلة على كل الجداول: المسؤول يدير الكل، الدكتور مواده فقط،
 --     الطالب مواده ودرجاته فقط.
 --   * الفرق: الفرقة = البرنامج + السنة (1..4). المسؤول يحدد مواد كل فرقة
---     في cohort_subjects، والطالب عند التسجيل يختار برنامجه وفرقته بس
---     فتظهر له مواد فرقته بعد الموافقة. student_subjects للمواد الإضافية
---     اللي شايلها طالب معين من فرقة تانية ويحددها المسؤول.
---     (قاعدة بيانات قائمة؟ شغّل supabase/migration-cohorts.sql بدل الملف ده.)
+--     في cohort_subjects. الطالب عند التسجيل يختار برنامجه وفرقته فتظهر
+--     له مواد فرقته الافتراضية معلّمة، ويقدر يزود مواد من برنامجه أو
+--     يشيل من الافتراضية؛ اختياره النهائي يظهر للمسؤول، وعند الموافقة
+--     يصبح مواده الفعلية بالضبط: (مواد فرقته − المستبعدة في
+--     excluded_subject_ids) ∪ الإضافية في student_subjects. المسؤول
+--     يقدر يعدّل مواد أي طالب لاحقًا من لوحته.
+--     (قاعدة بيانات قائمة؟ شغّل migration-cohorts.sql ثم
+--      migration-signup-subjects.sql بدل الملف ده.)
 --   * إجابات الكويز الصحيحة (quiz_questions.correct_index) لا تصل للطالب
 --     أبدًا: لا توجد policy قراءة للطالب على quiz_questions، والأسئلة
 --     تُجلب بـRPC بدون الإجابة، والتصحيح يتم على السيرفر بـRPC submit_quiz.
@@ -44,8 +48,14 @@ create table if not exists public.profiles (
   )),
   -- فرقة الطالب (1=الأولى … 4=الرابعة) مع برنامجه تحدد مواد فرقته
   cohort smallint check (cohort between 1 and 4),
-  -- عمود قديم (اختيار مواد عند التسجيل) — لم يعد يُستخدم، باقٍ للتوافق
-  requested_subject_ids uuid[] not null default '{}',
+  -- المواد النهائية اللي اختارها الطالب عند التسجيل (طلب معلق فقط؛
+  -- تُفرّغ عند الموافقة بعد تحويلها لمواد فعلية)
+  requested_subject_ids uuid[] not null default '{}'
+    check (cardinality(requested_subject_ids) <= 100),
+  -- مواد افتراضية من فرقة الطالب استبعدها (هو عند التسجيل أو المسؤول
+  -- لاحقًا) فلا تظهر له رغم أنها من مواد فرقته
+  excluded_subject_ids uuid[] not null default '{}'
+    check (cardinality(excluded_subject_ids) <= 100),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -88,8 +98,8 @@ create table if not exists public.cohort_subjects (
   primary key (program, cohort, subject_id)
 );
 
--- مواد إضافية لطالب معين (شايلها من فرقة تانية) يحددها المسؤول،
--- وتظهر له مع مواد فرقته.
+-- مواد إضافية لطالب معين فوق مواد فرقته: زودها هو عند التسجيل أو
+-- حددها المسؤول (شايلها من فرقة تانية)، وتظهر له مع مواد فرقته.
 create table if not exists public.student_subjects (
   student_id uuid not null references public.profiles (id) on delete cascade,
   subject_id uuid not null references public.subjects (id) on delete cascade,
@@ -200,7 +210,7 @@ returns boolean language sql stable security definer set search_path = public as
   )
 $$;
 
--- المواد الفعلية للطالب = مواد فرقته ∪ مواده الإضافية (الشايلها).
+-- المواد الفعلية للطالب = (مواد فرقته − المستبعدة) ∪ مواده الإضافية.
 create or replace function public.enrolled(p_subject_id uuid)
 returns boolean language sql stable security definer set search_path = public as $$
   select coalesce(public.app_role() = 'student' and (
@@ -213,7 +223,9 @@ returns boolean language sql stable security definer set search_path = public as
       from public.profiles me
       join public.cohort_subjects cs
         on cs.program = me.program and cs.cohort = me.cohort
-      where me.id = auth.uid() and cs.subject_id = p_subject_id
+      where me.id = auth.uid()
+        and cs.subject_id = p_subject_id
+        and not (p_subject_id = any (me.excluded_subject_ids))
     )
   ), false)
 $$;
@@ -232,6 +244,7 @@ declare
   v_name text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'name', '')), '');
   v_program text := nullif(trim(coalesce(new.raw_user_meta_data ->> 'program', '')), '');
   v_cohort smallint := null;
+  v_requested uuid[] := '{}';
 begin
   if v_program is not null and v_program not in (
     'تكنولوجيا الصناعات الخشبية', 'تكنولوجيا التصنيع الغذائي',
@@ -240,8 +253,8 @@ begin
   ) then
     v_program := null;
   end if;
-  -- الطالب يختار فرقته بس عند التسجيل (لا اختيار مواد)؛ مواد الفرقة
-  -- يحددها المسؤول وتظهر له تلقائيًا بعد الموافقة.
+  -- الطالب يختار فرقته فتظهر له موادها الافتراضية، ويقدر يزود أو
+  -- يشيل منها؛ اختياره النهائي يتحفظ هنا لمراجعة المسؤول.
   begin
     v_cohort := (new.raw_user_meta_data ->> 'cohort')::smallint;
     if v_cohort not between 1 and 4 then
@@ -250,6 +263,19 @@ begin
   exception when others then
     v_cohort := null;
   end;
+  if v_program is not null
+     and jsonb_typeof(new.raw_user_meta_data -> 'subject_ids') = 'array' then
+    select coalesce(array_agg(s.id), '{}')
+    into v_requested
+    from (
+      select distinct value as raw_id
+      from jsonb_array_elements_text(new.raw_user_meta_data -> 'subject_ids')
+      where value ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+      limit 50
+    ) picked
+    join public.subjects s
+      on s.id = picked.raw_id::uuid and s.program = v_program;
+  end if;
   insert into public.profiles (id, email, name, role, status, program, cohort, requested_subject_ids)
   values (
     new.id,
@@ -259,7 +285,7 @@ begin
     'pending',
     v_program,
     v_cohort,
-    '{}'
+    v_requested
   )
   on conflict (id) do nothing;
   return new;
@@ -320,6 +346,7 @@ create policy profiles_select on public.profiles for select to authenticated usi
             where cs.subject_id = ds.subject_id
               and cs.program = profiles.program
               and cs.cohort = profiles.cohort
+              and not (ds.subject_id = any (profiles.excluded_subject_ids))
           )
         )
     )
@@ -366,7 +393,8 @@ create policy student_subjects_admin_write on public.student_subjects for all to
   using (public.is_admin()) with check (public.is_admin());
 
 -- cohort_subjects: يقرأها أي مستخدم معتمد (الطالب يحتاجها لعرض مواد
--- فرقته)، ويديرها المسؤول فقط.
+-- فرقته)، ويديرها المسؤول فقط. نموذج التسجيل قبل الدخول يجيب مواد
+-- فرقة معينة بـRPC get_cohort_subject_ids فقط.
 drop policy if exists cohort_subjects_select on public.cohort_subjects;
 create policy cohort_subjects_select on public.cohort_subjects for select to authenticated using (
   public.app_role() is not null
@@ -455,6 +483,148 @@ create policy quiz_attempts_select on public.quiz_attempts for select to authent
 -- ----------------------------------------------------------------------------
 -- RPCs
 -- ----------------------------------------------------------------------------
+
+-- مواد فرقة معينة لنموذج التسجيل قبل الدخول (anon) — ids فقط.
+create or replace function public.get_cohort_subject_ids(p_program text, p_cohort int)
+returns table (subject_id uuid)
+language sql stable security definer set search_path = public as $$
+  select cs.subject_id
+  from public.cohort_subjects cs
+  where cs.program = p_program and cs.cohort = p_cohort
+$$;
+
+revoke all on function public.get_cohort_subject_ids(text, int) from public;
+grant execute on function public.get_cohort_subject_ids(text, int) to anon, authenticated;
+
+-- موافقة المسؤول على طلب تسجيل في transaction واحدة: المواد النهائية
+-- اللي اختارها الطالب تصبح مواده الفعلية بالضبط.
+create or replace function public.approve_registration(p_student_id uuid)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_profile public.profiles%rowtype;
+  v_program text;
+  v_cohort smallint;
+  v_selected uuid[];
+  v_defaults uuid[];
+begin
+  if not public.is_admin() then
+    raise exception 'الموافقة على طلبات التسجيل للمسؤول فقط';
+  end if;
+  select * into v_profile from public.profiles where id = p_student_id;
+  if not found or v_profile.role <> 'student' or v_profile.status <> 'pending' then
+    raise exception 'طلب التسجيل غير موجود أو سبق البت فيه';
+  end if;
+  v_program := coalesce(
+    v_profile.program,
+    (select s.program from public.subjects s
+     where s.id = any (v_profile.requested_subject_ids) limit 1),
+    'تكنولوجيا الصناعات الخشبية'
+  );
+  v_cohort := coalesce(v_profile.cohort, 1);
+
+  select coalesce(array_agg(cs.subject_id), '{}') into v_defaults
+  from public.cohort_subjects cs
+  where cs.program = v_program and cs.cohort = v_cohort;
+
+  -- الاختيار النهائي: مواد حقيقية من برنامج الطالب فقط.
+  -- طلب قديم بلا اختيار (قبل الميزة) يأخذ مواد فرقته الافتراضية.
+  select coalesce(array_agg(s.id), '{}') into v_selected
+  from public.subjects s
+  where s.id = any (v_profile.requested_subject_ids)
+    and s.program = v_program;
+  if cardinality(v_profile.requested_subject_ids) = 0 then
+    v_selected := v_defaults;
+  end if;
+
+  -- الإضافية فوق الافتراضية في student_subjects (استبدال كامل لضمان
+  -- أن النتيجة هي الاختيار النهائي بالضبط).
+  delete from public.student_subjects where student_id = p_student_id;
+  insert into public.student_subjects (student_id, subject_id)
+  select p_student_id, sid
+  from unnest(v_selected) as sid
+  where not (sid = any (v_defaults))
+  on conflict do nothing;
+
+  update public.profiles
+  set role = 'student',
+      status = 'approved',
+      program = v_program,
+      cohort = v_cohort,
+      requested_subject_ids = '{}',
+      -- الافتراضية اللي شالها الطالب تفضل مستبعدة حتى لو مواد الفرقة
+      -- اتغيرت بعد طلبه؛ أي مادة افتراضية جديدة لم يخترها تُستبعد أيضًا
+      -- عشان مواده تفضل هي اللي وافق عليها المسؤول بالضبط.
+      excluded_subject_ids = coalesce(
+        (select array_agg(d) from unnest(v_defaults) as d
+         where not (d = any (v_selected))),
+        '{}'
+      )
+  where id = p_student_id;
+end;
+$$;
+
+revoke all on function public.approve_registration(uuid) from public, anon;
+grant execute on function public.approve_registration(uuid) to authenticated;
+
+-- تعديل المسؤول لمادة فعلية لطالب معين لاحقًا (إضافة/إزالة أيا كان
+-- مصدر المادة: افتراضية من فرقته أو إضافية).
+create or replace function public.set_student_subject(
+  p_student_id uuid,
+  p_subject_id uuid,
+  p_enrolled boolean
+)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_profile public.profiles%rowtype;
+  v_is_default boolean;
+begin
+  if not public.is_admin() then
+    raise exception 'تعديل مواد الطلاب للمسؤول فقط';
+  end if;
+  select * into v_profile from public.profiles where id = p_student_id;
+  if not found or v_profile.role <> 'student' then
+    raise exception 'الطالب غير موجود';
+  end if;
+  if not exists (select 1 from public.subjects where id = p_subject_id) then
+    raise exception 'المادة غير موجودة';
+  end if;
+  v_is_default := exists (
+    select 1 from public.cohort_subjects cs
+    where cs.program = v_profile.program
+      and cs.cohort = v_profile.cohort
+      and cs.subject_id = p_subject_id
+  );
+  if p_enrolled then
+    -- شيلها من المستبعدة، ولو مش افتراضية ضيفها كإضافية.
+    update public.profiles
+    set excluded_subject_ids = array_remove(excluded_subject_ids, p_subject_id)
+    where id = p_student_id;
+    if v_is_default then
+      delete from public.student_subjects
+      where student_id = p_student_id and subject_id = p_subject_id;
+    else
+      insert into public.student_subjects (student_id, subject_id)
+      values (p_student_id, p_subject_id)
+      on conflict do nothing;
+    end if;
+  else
+    delete from public.student_subjects
+    where student_id = p_student_id and subject_id = p_subject_id;
+    if v_is_default then
+      update public.profiles
+      set excluded_subject_ids = (
+        select coalesce(array_agg(distinct x), '{}')
+        from unnest(excluded_subject_ids || p_subject_id) as x
+      )
+      where id = p_student_id;
+    end if;
+  end if;
+end;
+$$;
+revoke all on function public.set_student_subject(uuid, uuid, boolean) from public, anon;
+grant execute on function public.set_student_subject(uuid, uuid, boolean) to authenticated;
 
 -- أسئلة الكويز للطالب بدون الإجابات الصحيحة.
 create or replace function public.get_quiz_questions(p_quiz_id uuid)
