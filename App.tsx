@@ -6,10 +6,12 @@ import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseCl
  * بوابة TTU على Supabase (منصة حقيقية، لا localStorage):
  * - الحسابات في Supabase Auth، والبيانات في Postgres مع RLS صارمة
  *   (انظر supabase/schema.sql).
- * - الطالب يسجل ذاتيًا بحالة pending ويختار برنامجه وفرقته بس، ولا
- *   يدخل قبل موافقة المسؤول؛ بعدها تظهر له مواد فرقته تلقائيًا.
- * - المسؤول يحدد مواد كل فرقة (برنامج + سنة) من لوحته، ويقدر يضيف
- *   لطالب معين مواد إضافية شايلها من فرقة تانية (student_subjects).
+ * - الطالب يسجل ذاتيًا بحالة pending: يختار برنامجه وفرقته فتظهر له
+ *   مواد فرقته الافتراضية معلّمة، ويقدر يزود مواد من برنامجه أو يشيل
+ *   من الافتراضية. اختياره النهائي يظهر للمسؤول، ولا يدخل قبل موافقته؛
+ *   عند الموافقة تصبح المواد المختارة مواده الفعلية بالضبط.
+ * - المسؤول يحدد مواد كل فرقة (برنامج + سنة) من لوحته، ويقدر يعدّل
+ *   مواد أي طالب لاحقًا (إضافة/إزالة أيا كان مصدر المادة).
  * - الدكتور يرى مواده فقط، والطالب مواده ودرجاته فقط.
  * - إجابات الكويز الصحيحة لا تصل للطالب: الأسئلة تُجلب بـRPC بدون
  *   الإجابة، والتصحيح على السيرفر بـRPC submit_quiz.
@@ -20,7 +22,7 @@ import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseCl
 
 type Role = 'admin' | 'doctor' | 'student';
 type Status = 'pending' | 'approved' | 'rejected';
-type User = { id: string; name: string; email: string; role: Role; status: Status; program?: string; cohort?: number; subjectIds: string[]; extraSubjectIds: string[] };
+type User = { id: string; name: string; email: string; role: Role; status: Status; program?: string; cohort?: number; subjectIds: string[]; extraSubjectIds: string[]; excludedSubjectIds: string[] };
 type Subject = { id: string; code: string; name: string; program: string; level: string };
 type Lecture = { id: string; subjectId: string; doctorId: string; title: string; url: string; kind: 'youtube' | 'drive' | 'link'; date: string; desc: string };
 type Question = { text: string; options: string[]; correct: number; points: number };
@@ -110,7 +112,7 @@ async function fetchDb(me: User): Promise<DB> {
   if (!supabase) return emptyDb;
   const [subjects, profiles, doctorSubjects, studentSubjects, cohortSubjectsRes, lectures, quizzes, attempts, questions] = await Promise.all([
     fetchSubjects(),
-    supabase.from('profiles').select('id, email, name, role, status, program, cohort, requested_subject_ids, created_at').order('created_at'),
+    supabase.from('profiles').select('id, email, name, role, status, program, cohort, requested_subject_ids, excluded_subject_ids, created_at').order('created_at'),
     supabase.from('doctor_subjects').select('doctor_id, subject_id'),
     supabase.from('student_subjects').select('student_id, subject_id'),
     supabase.from('cohort_subjects').select('program, cohort, subject_id'),
@@ -129,19 +131,21 @@ async function fetchDb(me: User): Promise<DB> {
     .map(r => ({ program: r.program, cohort: r.cohort, subjectId: r.subject_id }));
   const extraIdsOf = (userId: string) =>
     (studentSubjects.data || []).filter(r => r.student_id === userId).map(r => r.subject_id);
-  // مواد الطالب الفعلية = مواد فرقته (برنامج + فرقة) ∪ مواده الإضافية الشايلها
+  // مواد الطالب الفعلية = (مواد فرقته − المستبعدة) ∪ مواده الإضافية
   const subjectIdsOf = (p: any) => p.role === 'doctor'
     ? (doctorSubjects.data || []).filter(r => r.doctor_id === p.id).map(r => r.subject_id)
     : p.role === 'student'
       ? [...new Set([
-          ...cohortSubjects.filter(cs => cs.program === p.program && cs.cohort === p.cohort).map(cs => cs.subjectId),
+          ...cohortSubjects
+            .filter(cs => cs.program === p.program && cs.cohort === p.cohort && !(p.excluded_subject_ids || []).includes(cs.subjectId))
+            .map(cs => cs.subjectId),
           ...extraIdsOf(p.id),
         ])]
       : [];
   const allProfiles = profiles.data || [];
   const users: User[] = allProfiles
     .filter(p => p.status === 'approved')
-    .map(p => ({ id: p.id, name: p.name, email: p.email, role: p.role, status: p.status, program: p.program || undefined, cohort: p.cohort || undefined, subjectIds: subjectIdsOf(p), extraSubjectIds: p.role === 'student' ? extraIdsOf(p.id) : [] }));
+    .map(p => ({ id: p.id, name: p.name, email: p.email, role: p.role, status: p.status, program: p.program || undefined, cohort: p.cohort || undefined, subjectIds: subjectIdsOf(p), extraSubjectIds: p.role === 'student' ? extraIdsOf(p.id) : [], excludedSubjectIds: p.role === 'student' ? (p.excluded_subject_ids || []) : [] }));
   const registrationRequests: RegistrationRequest[] = allProfiles
     .filter(p => p.status === 'pending' && p.role === 'student')
     .map(p => ({ id: p.id, name: p.name, email: p.email, program: p.program || undefined, cohort: p.cohort || undefined, subjectIds: p.requested_subject_ids || [], createdAt: (p.created_at || '').slice(0, 10) }));
@@ -212,7 +216,7 @@ export default function App() {
         say('حسابك مش مكتمل في المنصة — تواصل مع مسؤول النظام');
         return;
       }
-      const p: User = { id: data.id, name: data.name, email: data.email, role: data.role, status: data.status, program: data.program || undefined, cohort: data.cohort || undefined, subjectIds: [], extraSubjectIds: [] };
+      const p: User = { id: data.id, name: data.name, email: data.email, role: data.role, status: data.status, program: data.program || undefined, cohort: data.cohort || undefined, subjectIds: [], extraSubjectIds: [], excludedSubjectIds: [] };
       setProfile(p);
       if (p.status === 'approved') {
         try { const fresh = await fetchDb(p); if (!cancelled) setDb(fresh); }
@@ -228,7 +232,8 @@ export default function App() {
         cohort: db.users.find(u => u.id === profile.id)?.cohort ?? profile.cohort,
         program: db.users.find(u => u.id === profile.id)?.program ?? profile.program,
         subjectIds: db.users.find(u => u.id === profile.id)?.subjectIds || [],
-        extraSubjectIds: db.users.find(u => u.id === profile.id)?.extraSubjectIds || [] }
+        extraSubjectIds: db.users.find(u => u.id === profile.id)?.extraSubjectIds || [],
+        excludedSubjectIds: db.users.find(u => u.id === profile.id)?.excludedSubjectIds || [] }
     : null;
 
   const logout = async () => {
@@ -278,12 +283,19 @@ export default function App() {
   const actions: Actions = {
     toggleAssign: async (user, subjectId) => {
       if (!supabase) return false;
-      const table = user.role === 'doctor' ? 'doctor_subjects' : 'student_subjects';
-      const key = user.role === 'doctor' ? 'doctor_id' : 'student_id';
-      const has = (user.role === 'doctor' ? user.subjectIds : user.extraSubjectIds).includes(subjectId);
+      if (user.role === 'student') {
+        // تعديل مادة فعلية أيا كان مصدرها (افتراضية/إضافية) على السيرفر.
+        const { error } = await supabase.rpc('set_student_subject', {
+          p_student_id: user.id, p_subject_id: subjectId,
+          p_enrolled: !user.subjectIds.includes(subjectId),
+        });
+        if (error) return fail(error);
+        await refresh(); return true;
+      }
+      const has = user.subjectIds.includes(subjectId);
       const { error } = has
-        ? await supabase.from(table).delete().eq(key, user.id).eq('subject_id', subjectId)
-        : await supabase.from(table).insert({ [key]: user.id, subject_id: subjectId });
+        ? await supabase.from('doctor_subjects').delete().eq('doctor_id', user.id).eq('subject_id', subjectId)
+        : await supabase.from('doctor_subjects').insert({ doctor_id: user.id, subject_id: subjectId });
       if (error) return fail(error);
       await refresh(); return true;
     },
@@ -298,26 +310,19 @@ export default function App() {
     },
     setStudentCohort: async (student, program, cohort) => {
       if (!supabase) return false;
+      // تغيير البرنامج/الفرقة يصفّر استبعادات الفرقة القديمة؛ المواد
+      // الإضافية الشايلها تفضل كما هي ويعدّلها المسؤول من نفس المكان.
       const { error } = await supabase.from('profiles')
-        .update({ program, cohort }).eq('id', student.id);
+        .update({ program, cohort, excluded_subject_ids: [] }).eq('id', student.id);
       if (error) return fail(error);
       await refresh(); return true;
     },
     approveRequest: async (req) => {
       if (!supabase) return false;
-      const program = req.program || db.subjects.find(s => s.id === req.subjectIds[0])?.program || PROGRAMS[0];
-      const cohort = req.cohort && COHORTS.includes(req.cohort) ? req.cohort : 1;
-      const { error } = await supabase.from('profiles')
-        .update({ role: 'student', status: 'approved', program, cohort, requested_subject_ids: [] }).eq('id', req.id);
+      // الموافقة على السيرفر في transaction واحدة: المواد النهائية اللي
+      // اختارها الطالب تصبح مواده الفعلية بالضبط.
+      const { error } = await supabase.rpc('approve_registration', { p_student_id: req.id });
       if (error) return fail(error);
-      // مواد الفرقة تظهر تلقائيًا؛ أي مواد قديمة مختارة عند التسجيل
-      // (قبل نظام الفرق) تتحول لمواد إضافية عشان ما تضيعش.
-      const legacyIds = req.subjectIds.filter(id => db.subjects.some(s => s.id === id));
-      if (legacyIds.length) {
-        const { error: linkError } = await supabase.from('student_subjects')
-          .upsert(legacyIds.map(subject_id => ({ student_id: req.id, subject_id })), { ignoreDuplicates: true });
-        if (linkError) return fail(linkError);
-      }
       await refresh(); return true;
     },
     rejectRequest: async (req) => {
@@ -427,13 +432,13 @@ export default function App() {
       : view === 'home' ? <Home goLogin={() => setView(me || authUserId ? 'dash' : 'login')} />
       : authLoading ? <main className="wrap loginWrap"><div className="loginCard"><h2>جاري التحميل…</h2><p className="muted">بنجهز حسابك وبياناتك</p></div></main>
       : profile && profile.status !== 'approved' ? <PendingNotice profile={profile} logout={logout} />
-      : view === 'login' && !me ? <Login say={say} onAuthed={() => setView('dash')} />
+      : view === 'login' && !me ? <Login say={say} subjects={db.subjects} onAuthed={() => setView('dash')} />
       : me ? (me.role === 'admin'
           ? <Admin db={db} actions={actions} me={me} say={say} />
           : me.role === 'doctor'
             ? <Doctor db={db} actions={actions} me={me} say={say} />
             : <Student db={db} actions={actions} me={me} say={say} />)
-      : <Login say={say} onAuthed={() => setView('dash')} />}
+      : <Login say={say} subjects={db.subjects} onAuthed={() => setView('dash')} />}
 
     <footer><div className="wrap foot">
       <div className="brand light"><img src="/ttu-emblem.png" alt="" /><span><b>جامعة طيبة التكنولوجية</b><small>THEBES TECHNOLOGICAL UNIVERSITY</small></span></div>
@@ -503,12 +508,49 @@ function Home({ goLogin }: { goLogin: () => void }) {
   </>;
 }
 
-function Login({ say, onAuthed }: { say: (m: string) => void; onAuthed: () => void }) {
+function Login({ say, subjects, onAuthed }: { say: (m: string) => void; subjects: Subject[]; onAuthed: () => void }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [reg, setReg] = useState({ name: '', email: '', password: '', confirm: '', program: '', cohort: '' });
   const [regErr, setRegErr] = useState(''); const [regDone, setRegDone] = useState(false);
+  // مواد الفرقة الافتراضية (من السيرفر) واختيار الطالب النهائي بعد التعديل
+  const [defaultSubjectIds, setDefaultSubjectIds] = useState<string[]>([]);
+  const [selectedSubjectIds, setSelectedSubjectIds] = useState<string[]>([]);
+  const [subjectsLoading, setSubjectsLoading] = useState(false);
+  const [subjectsErr, setSubjectsErr] = useState('');
+  const [subjectsNonce, setSubjectsNonce] = useState(0);
+
+  useEffect(() => {
+    if (!supabase || !reg.program || !reg.cohort) {
+      setDefaultSubjectIds([]); setSelectedSubjectIds([]); setSubjectsErr('');
+      return;
+    }
+    let cancelled = false;
+    setSubjectsLoading(true); setSubjectsErr('');
+    supabase.rpc('get_cohort_subject_ids', { p_program: reg.program, p_cohort: Number(reg.cohort) })
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        setSubjectsLoading(false);
+        if (error) {
+          setDefaultSubjectIds([]); setSelectedSubjectIds([]);
+          setSubjectsErr('تعذر تحميل مواد فرقتك الافتراضية — جرّب تاني');
+          return;
+        }
+        const ids = (data || []).map((r: any) => r.subject_id as string);
+        setDefaultSubjectIds(ids);
+        setSelectedSubjectIds(ids); // الافتراضية معلّمة، والطالب يزود أو يشيل
+      });
+    return () => { cancelled = true; };
+  }, [reg.program, reg.cohort, subjectsNonce]);
+
+  const programSubjects = subjects
+    .filter(sub => sub.program === reg.program)
+    .sort((a, b) =>
+      Number(defaultSubjectIds.includes(b.id)) - Number(defaultSubjectIds.includes(a.id))
+      || a.level.localeCompare(b.level, 'ar') || a.code.localeCompare(b.code));
+  const toggleRegSubject = (id: string) =>
+    setSelectedSubjectIds(ids => ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -538,11 +580,16 @@ function Login({ say, onAuthed }: { say: (m: string) => void; onAuthed: () => vo
     if (reg.password !== reg.confirm) { setRegErr('كلمة السر وتأكيدها مش متطابقين'); return; }
     if (!PROGRAMS.includes(reg.program)) { setRegErr('اختر برنامجك'); return; }
     if (!COHORTS.includes(Number(reg.cohort))) { setRegErr('اختر فرقتك'); return; }
+    if (subjectsLoading) { setRegErr('استنى تحميل مواد فرقتك الافتراضية'); return; }
+    if (subjectsErr) { setRegErr(subjectsErr); return; }
+    const finalSubjectIds = selectedSubjectIds.filter(id =>
+      subjects.some(sub => sub.id === id && sub.program === reg.program));
+    if (!finalSubjectIds.length) { setRegErr('اختار مادة واحدة على الأقل — مواد فرقتك الافتراضية معلّمة وتقدر تزود أو تشيل منها'); return; }
     setBusy(true); setRegErr('');
     const { data, error } = await supabase.auth.signUp({
       email: regEmail,
       password: reg.password,
-      options: { data: { name, program: reg.program, cohort: Number(reg.cohort) } },
+      options: { data: { name, program: reg.program, cohort: Number(reg.cohort), subject_ids: finalSubjectIds } },
     });
     if (error) {
       setBusy(false);
@@ -560,11 +607,12 @@ function Login({ say, onAuthed }: { say: (m: string) => void; onAuthed: () => vo
     if (data.session) await supabase.auth.signOut();
     setBusy(false); setRegDone(true);
     setReg({ name: '', email: '', password: '', confirm: '', program: '', cohort: '' });
+    setDefaultSubjectIds([]); setSelectedSubjectIds([]);
     say('اتبعت طلب إنشاء الحساب للمسؤول');
   };
 
   return <main className="wrap loginWrap">
-    <div className="loginCard">
+    <div className={mode === 'register' ? 'loginCard registerCard' : 'loginCard'}>
       <img src="/ttu-emblem.png" alt="" className="loginLogo" />
       <h2>{mode === 'login' ? 'دخول بوابة التعلم' : 'إنشاء حساب طالب'}</h2>
       <p className="muted">{mode === 'login' ? 'للمسؤول والدكاترة والطلاب' : 'سجّل بنفسك، ومسؤول النظام يوافق على طلبك فيُنشأ الحساب'}</p>
@@ -602,7 +650,36 @@ function Login({ say, onAuthed }: { say: (m: string) => void; onAuthed: () => vo
             <option value="">اختر فرقتك</option>
             {COHORTS.map(c => <option key={c} value={c}>{cohortLabel(c)}</option>)}
           </select></label>
-          <p className="muted loginNote">مش محتاج تختار مواد — مواد فرقتك هتظهر لك تلقائيًا بعد موافقة مسؤول النظام.</p>
+          {reg.program && reg.cohort && (
+            <fieldset className="regSubjects">
+              <legend>موادك — مواد {cohortLabel(Number(reg.cohort))} الافتراضية معلّمة</legend>
+              {subjectsLoading
+                ? <p className="muted">جاري تحميل مواد فرقتك الافتراضية…</p>
+                : subjectsErr
+                  ? <><p className="err" role="alert">{subjectsErr}</p>
+                      <button type="button" className="mini" onClick={() => setSubjectsNonce(n => n + 1)}>إعادة المحاولة</button></>
+                  : programSubjects.length === 0
+                    ? <p className="muted">لسه مفيش مواد متسجلة لبرنامجك — تواصل مع مسؤول النظام.</p>
+                    : <>
+                        <p className="muted">دي مواد فرقتك الافتراضية معلّمة جاهزة. تقدر <b>تزود</b> مواد تانية من برنامجك أو <b>تشيل</b> من الافتراضية، واختيارك النهائي هيروح لمسؤول النظام مع طلبك.</p>
+                        <div className="checkGrid">{programSubjects.map(sub => {
+                          const isDefault = defaultSubjectIds.includes(sub.id);
+                          const checked = selectedSubjectIds.includes(sub.id);
+                          return <label key={sub.id} className="check">
+                            <input type="checkbox" checked={checked} onChange={() => toggleRegSubject(sub.id)} />
+                            <span>{sub.name} <small>({sub.code} · {sub.level})</small>
+                              <span className="subjectBadge">{isDefault ? 'افتراضية لفرقتك' : 'إضافية'}</span></span>
+                          </label>;
+                        })}</div>
+                        <p className="muted">اخترت {selectedSubjectIds.length} مادة
+                          {defaultSubjectIds.some(id => !selectedSubjectIds.includes(id)) &&
+                            ` · شلت من الافتراضية: ${defaultSubjectIds.filter(id => !selectedSubjectIds.includes(id)).map(id => subjects.find(sub => sub.id === id)?.name).filter(Boolean).join('، ')}`}
+                          {selectedSubjectIds.some(id => !defaultSubjectIds.includes(id)) &&
+                            ` · زودت: ${selectedSubjectIds.filter(id => !defaultSubjectIds.includes(id)).map(id => subjects.find(sub => sub.id === id)?.name).filter(Boolean).join('، ')}`}
+                        </p>
+                      </>}
+            </fieldset>
+          )}
           {regErr && <p className="err" role="alert">{regErr}</p>}
           <button className="btn full" disabled={busy}>{busy ? 'جاري إرسال الطلب…' : 'إرسال طلب إنشاء الحساب'}</button>
           <p className="muted loginNote">الطلب بيروح لمسؤول النظام للمراجعة، والحساب بيُفعّل وتقدر تدخل بعد الموافقة بس. التسجيل الذاتي للطلاب فقط؛ الدكاترة حساباتهم من المسؤول.</p>
@@ -669,7 +746,7 @@ function CohortsAdmin({ db, actions, say }: { db: DB; actions: Actions; say: (m:
       say(`اتحدثت مواد ${cohortLabel(cohort)} — ${program}`);
   };
   return <>
-    <p className="muted">حدّد مواد كل فرقة: اختر البرنامج والفرقة وعلّم على موادها. أي تعديل ينعكس فورًا على كل طلاب الفرقة، والطالب الجديد بيختار فرقته بس عند التسجيل فتظهر له المواد دي بعد موافقتك.</p>
+    <p className="muted">حدّد مواد كل فرقة: اختر البرنامج والفرقة وعلّم على موادها. دي المواد الافتراضية اللي بتظهر معلّمة للطالب الجديد عند التسجيل ويقدر يزود أو يشيل منها قبل إرسال طلبه، وأي تعديل هنا ينعكس على طلاب الفرقة (ما عدا مادة طالب استبعدها بنفسه أو استبعدتها له).</p>
     <div className="formGrid" style={{ marginBottom: 18 }}>
       <label>البرنامج<select value={program} onChange={e => setProgram(e.target.value)}>
         {PROGRAMS.map(p => <option key={p} value={p}>{p}</option>)}</select></label>
@@ -706,18 +783,28 @@ function RegistrationRequestsAdmin({ db, actions, say }: { db: DB; actions: Acti
   };
   if (!db.registrationRequests.length) return <p className="empty">مفيش طلبات تسجيل معلقة. لما طالب يعمل حساب بنفسه هيظهر طلبه هنا للموافقة أو الرفض.</p>;
   return <>
-    <p className="muted">طلبات إنشاء حسابات الطلاب المعلقة ({db.registrationRequests.length}). الطالب مش بيقدر يدخل غير بعد موافقتك، والموافقة بتفعّل حسابه وتظهر له مواد فرقته تلقائيًا.</p>
+    <p className="muted">طلبات إنشاء حسابات الطلاب المعلقة ({db.registrationRequests.length}). الطالب مش بيقدر يدخل غير بعد موافقتك، والموافقة بتفعّل حسابه وتصبح المواد النهائية اللي اختارها هي مواده الفعلية بالضبط.</p>
     <div className="tableWrap"><table>
-      <thead><tr><th>الطالب</th><th>البريد</th><th>البرنامج والفرقة</th><th>مواد فرقته</th><th>تاريخ الطلب</th><th>القرار</th></tr></thead>
-      <tbody>{db.registrationRequests.map(r => <tr key={r.id}>
+      <thead><tr><th>الطالب</th><th>البريد</th><th>البرنامج والفرقة</th><th>المواد النهائية اللي اختارها</th><th>تاريخ الطلب</th><th>القرار</th></tr></thead>
+      <tbody>{db.registrationRequests.map(r => {
+        const defaults = db.cohortSubjects.filter(cs => cs.program === r.program && cs.cohort === r.cohort).map(cs => cs.subjectId);
+        // طلب قديم قبل ميزة اختيار المواد: اختياره فاضي فيأخذ افتراضية فرقته
+        const chosen = r.subjectIds.length ? r.subjectIds : defaults;
+        const nameOf = (id: string) => db.subjects.find(s => s.id === id)?.name;
+        const added = chosen.filter(id => !defaults.includes(id)).map(nameOf).filter(Boolean);
+        const removed = defaults.filter(id => !chosen.includes(id)).map(nameOf).filter(Boolean);
+        return <tr key={r.id}>
         <td><b>{r.name}</b></td><td dir="ltr">{r.email}</td><td>{r.program || 'غير محدد'} · {cohortLabel(r.cohort)}</td>
-        <td>{db.cohortSubjects.filter(cs => cs.program === r.program && cs.cohort === r.cohort)
-          .map(cs => db.subjects.find(s => s.id === cs.subjectId)?.name).filter(Boolean).join('، ') || 'لسه ما اتحددتش مواد للفرقة'}</td>
+        <td>{chosen.map(nameOf).filter(Boolean).join('، ') || 'لسه ما اتحددتش مواد للفرقة'}
+          {added.length > 0 && <><br /><small>زود على الافتراضية: {added.join('، ')}</small></>}
+          {removed.length > 0 && <><br /><small>شال من الافتراضية: {removed.join('، ')}</small></>}
+          {!r.subjectIds.length && defaults.length > 0 && <><br /><small>(طلب قبل اختيار المواد — هياخد افتراضية فرقته)</small></>}</td>
         <td>{r.createdAt || '—'}</td>
         <td><div className="reqActions">
           <button className="btn small" disabled={busyId === r.id} onClick={() => approve(r)}>موافقة وتفعيل الحساب</button>
           <button className="mini danger" disabled={busyId === r.id} onClick={() => reject(r)}>رفض</button>
-        </div></td></tr>)}</tbody></table></div>
+        </div></td></tr>;
+      })}</tbody></table></div>
   </>;
 }
 
@@ -916,12 +1003,13 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
           <td>{u.subjectIds.length ? u.subjectIds.map(id => db.subjects.find(s => s.id === id)?.name).filter(Boolean).join('، ') : '—'}</td>
           <td><button className="mini danger" onClick={() => remove(u)}>حذف</button></td></tr>)}</tbody></table></div>
     </div>)}
-    <h3>فرقة كل طالب ومواده الإضافية</h3>
-    <p className="muted">مواد الفرقة بتظهر للطالب تلقائيًا من تبويب «الفرق وموادها». من هنا تقدر تغيّر فرقة الطالب، وتضيف له مواد إضافية شايلها من فرقة تانية فتظهر له مع مواد فرقته.</p>
+    <h3>فرقة كل طالب ومواده الفعلية</h3>
+    <p className="muted">من هنا تقدر تغيّر فرقة الطالب وتعدّل مواده الفعلية مباشرة: علّم على المادة لتظهر له، وشيل العلامة لتختفي عنه — سواء كانت افتراضية من فرقته أو إضافية شايلها من فرقة تانية.</p>
     {db.users.filter(u => u.role === 'student').map(st => {
       const cohortIds = db.cohortSubjects
         .filter(cs => cs.program === st.program && cs.cohort === st.cohort).map(cs => cs.subjectId);
-      const extraCandidates = db.subjects.filter(s => !cohortIds.includes(s.id));
+      // مواد برنامجه كلها + أي مادة إضافية من برنامج تاني مسجلة له فعلًا
+      const candidates = db.subjects.filter(s => s.program === st.program || st.extraSubjectIds.includes(s.id));
       return <article className="card" key={st.id} style={{ marginBottom: 14 }}>
         <b>{st.name}</b> <span className="muted">· {st.program} · {cohortLabel(st.cohort)}</span>
         <div className="formGrid" style={{ margin: '12px 0' }}>
@@ -932,13 +1020,16 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
             onChange={async e => { if (await actions.setStudentCohort(st, st.program || PROGRAMS[0], Number(e.target.value))) say(`اتحدثت فرقة ${st.name}`); }}>
             {COHORTS.map(c => <option key={c} value={c}>{cohortLabel(c)}</option>)}</select></label>
         </div>
-        <p className="muted">مواد فرقته: {cohortIds.length
-          ? cohortIds.map(id => db.subjects.find(s => s.id === id)?.name).filter(Boolean).join('، ')
-          : 'لسه ما اتحددتش — حددها من تبويب «الفرق وموادها»'}</p>
-        <p className="muted" style={{ marginBottom: 6 }}>مواد إضافية شايلها (علّم عليها):</p>
-        <div className="checkGrid">{extraCandidates.map(s => <label key={s.id} className="check">
-          <input type="checkbox" checked={st.extraSubjectIds.includes(s.id)} onChange={() => toggleEnroll(st, s.id)} />
-          {s.name} <small>({s.program} · {s.level})</small></label>)}</div>
+        <p className="muted" style={{ marginBottom: 6 }}>مواده الفعلية ({st.subjectIds.length} مادة — علّم أو شيل العلامة للتعديل):</p>
+        <div className="checkGrid">{candidates.map(s => {
+          const isDefault = cohortIds.includes(s.id);
+          const checked = st.subjectIds.includes(s.id);
+          return <label key={s.id} className="check">
+            <input type="checkbox" checked={checked} onChange={() => toggleEnroll(st, s.id)} />
+            <span>{s.name} <small>({s.code} · {s.level})</small>
+              <span className="subjectBadge">{isDefault ? (checked ? 'افتراضية لفرقته' : 'افتراضية مستبعدة') : 'إضافية'}</span></span>
+          </label>;
+        })}</div>
       </article>;
     })}
   </>;
