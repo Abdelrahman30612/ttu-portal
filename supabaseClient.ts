@@ -18,15 +18,14 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
   : null;
 
 /**
- * عميل ثانوي بلا جلسة محفوظة، يستخدمه المسؤول لإنشاء حسابات
- * الدكاترة/الطلاب (يدويًا أو استيراد Excel) عبر signUp دون أن
- * تُستبدل جلسته هو. بعد الإنشاء يحدّث المسؤول الـprofile بالدور
- * والحالة approved ويربط المواد بصلاحياته.
+ * عميل ثانوي بلا جلسة محفوظة، للطريقة القديمة الاحتياطية بس لو Edge
+ * Function إنشاء الحسابات (admin-create-accounts) غير منشورة: المسؤول
+ * ينشئ حسابات الدكاترة/الطلاب عبر signUp دون أن تُستبدل جلسته هو، ثم
+ * يحدّث الـprofile بالدور والحالة approved ويربط المواد بصلاحياته.
  *
- * حدود الحل: يحتاج إيقاف "Confirm email" في Supabase Auth حتى يقدر
- * الحساب الجديد يدخل فورًا، وsignUp له rate limits من Supabase
- * (مناسب للدفعات الصغيرة/المتوسطة). للدفعات الكبيرة جدًا الحل
- * الصحيح Edge Function بـservice_role على السيرفر فقط.
+ * حدود الـfallback: بيقف لو CAPTCHA مفعّل في Supabase Auth (signUp
+ * بيحتاج توكن)، وله rate limits. الطريقة الأساسية هي Edge Function
+ * على السيرفر بـservice_role هناك فقط (انظر README).
  */
 export function createSignupClient(): SupabaseClient | null {
   if (!isSupabaseConfigured) return null;

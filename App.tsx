@@ -16,8 +16,11 @@ import { supabase, createSignupClient, isSupabaseConfigured } from './supabaseCl
  * - الدكتور يرى مواده فقط، والطالب مواده ودرجاته فقط.
  * - إجابات الكويز الصحيحة لا تصل للطالب: الأسئلة تُجلب بـRPC بدون
  *   الإجابة، والتصحيح على السيرفر بـRPC submit_quiz.
- * - إنشاء المسؤول للحسابات (يدوي/Excel) عبر signUp من عميل ثانوي
- *   بلا جلسة، ثم تحديث الـprofile وربط المواد بصلاحيات المسؤول.
+ * - إنشاء المسؤول للحسابات (يدوي/Excel) عبر Edge Function على السيرفر
+ *   (admin-create-accounts بـservice_role هناك فقط) فبيشتغل حتى لو
+ *   CAPTCHA مفعّل. لو الـFunction غير منشورة، الواجهة بتقول كده صراحة
+ *   وبتسقط للطريقة القديمة: signUp من عميل ثانوي بلا جلسة ثم تحديث
+ *   الـprofile وربط المواد بصلاحيات المسؤول.
  *   لا يوجد service_role key في الواجهة إطلاقًا.
  */
 
@@ -40,6 +43,8 @@ type ProgramInput = { name: string; facultyName: string; description: string; so
 type CohortInput = { programId: string; name: string; cohortNumber?: number; sortOrder: number };
 type SubjectInput = { code: string; name: string; programId: string; level: string };
 type QuizResultRow = { position: number; text: string; options: string[]; studentAnswer: number; correctIndex: number; points: number; earnedPoints: number };
+type CreateAccountInput = { row?: number; name: string; email: string; password: string; role: 'doctor' | 'student'; programId?: string; cohortId?: string; subjectIds?: string[] };
+type CreateAccountResult = { ok: boolean; partial?: boolean; reason?: string };
 
 type Actions = {
   toggleAssign: (user: User, subjectId: string) => Promise<boolean>;
@@ -47,8 +52,8 @@ type Actions = {
   setStudentCohort: (student: User, programId: string, cohortId: string) => Promise<boolean>;
   approveRequest: (req: RegistrationRequest) => Promise<boolean>;
   rejectRequest: (req: RegistrationRequest) => Promise<boolean>;
-  createAccount: (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; programId?: string; cohortId?: string }) => Promise<boolean>;
-  importAccounts: (rows: ImportRow[], onProgress: (done: number, total: number) => void) => Promise<{ created: ImportRow[]; partial: (ImportRow & { note: string })[]; failed: ImportError[] }>;
+  createAccount: (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; programId?: string; cohortId?: string }) => Promise<{ ok: boolean; notice?: string }>;
+  importAccounts: (rows: ImportRow[], onProgress: (done: number, total: number) => void) => Promise<{ created: ImportRow[]; partial: (ImportRow & { note: string })[]; failed: ImportError[]; notice?: string }>;
   restoreRequest: (req: RegistrationRequest) => Promise<boolean>;
   deleteUser: (id: string) => Promise<boolean>;
   addProgram: (input: ProgramInput) => Promise<boolean>;
@@ -347,9 +352,11 @@ export default function App() {
 
   const fail = (e: any) => { say('حصل خطأ: ' + (e?.message || e)); return false; };
 
-  // إنشاء حساب بواسطة المسؤول دون service_role: signUp من عميل ثانوي بلا
-  // جلسة (جلستك لا تتأثر)، ثم تحديث الـprofile بالدور والاعتماد وربط المواد.
-  const createAccountInternal = async (input: { name: string; email: string; password: string; role: 'doctor' | 'student'; programId?: string; cohortId?: string; subjectIds?: string[] }): Promise<{ ok: boolean; partial?: boolean; reason?: string }> => {
+  // الطريقة القديمة (fallback بس لو Edge Function غير منشورة): إنشاء
+  // حساب بواسطة المسؤول دون service_role: signUp من عميل ثانوي بلا
+  // جلسة (جلستك لا تتأثر)، ثم تحديث الـprofile بالدور والاعتماد وربط
+  // المواد. بتقف لو CAPTCHA مفعّل في Supabase Auth لأن signUp بيحتاج توكن.
+  const createAccountLegacy = async (input: CreateAccountInput): Promise<CreateAccountResult> => {
     const program = input.role === 'student' ? db.programs.find(p => p.id === input.programId) : undefined;
     const cohort = input.role === 'student' ? db.cohorts.find(c => c.id === input.cohortId && c.programId === input.programId) : undefined;
     if (input.role === 'student' && (!program || !cohort)) return { ok: false, reason: 'اختر برنامج الطالب وفرقة من فرق هذا البرنامج' };
@@ -396,6 +403,69 @@ export default function App() {
       if (linkError) return { ok: false, partial: true, reason: 'اتعمل الحساب واتعتمد، لكن تعذر ربط المواد: ' + linkError.message + ' — اربطها يدويًا من لوحة المسؤول' };
     }
     return { ok: true };
+  };
+
+  // إنشاء دفعة حسابات: Edge Function على السيرفر الأول (بتتحقق إن
+  // المستدعي مسؤول معتمد وبتنشئ بـservice_role هناك، فبتشتغل حتى لو
+  // CAPTCHA مفعّل). السقوط للطريقة القديمة بيحصل فقط لو الـFunction
+  // غير منشورة أصلًا (404) ومع رسالة واضحة؛ أي خطأ تاني (صلاحيات/
+  // سيرفر/شبكة بعد بدء التنفيذ) ما بنعيدش المحاولة بالطريقة القديمة
+  // عشان ما نعملش حسابات مكررة أو نصف منفذة بصمت.
+  const createAccountsBatch = async (
+    inputs: CreateAccountInput[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{ results: CreateAccountResult[]; notice?: string }> => {
+    if (!supabase) return { results: inputs.map(() => ({ ok: false, reason: 'إعدادات Supabase ناقصة' })) };
+    const results: CreateAccountResult[] = new Array(inputs.length);
+    const CHUNK = 50;
+    let done = 0;
+    for (let start = 0; start < inputs.length; start += CHUNK) {
+      const chunk = inputs.slice(start, start + CHUNK);
+      const { data, error } = await supabase.functions.invoke('admin-create-accounts', {
+        body: { accounts: chunk },
+      });
+      if (error) {
+        const status = (error as any)?.context?.status;
+        const notDeployed = status === 404
+          || /function.*not found|not found.*function|404/i.test(error.message || '');
+        if (notDeployed && start === 0) {
+          const notice = 'Edge Function إنشاء الحسابات (admin-create-accounts) غير منشورة على Supabase، فهنكمل بالطريقة الحالية signUp من الواجهة — دي بتقف لو CAPTCHA مفعّل. انشرها من README عشان الإنشاء والاستيراد يشتغلوا مع CAPTCHA.';
+          say(notice);
+          for (let i = 0; i < inputs.length; i++) {
+            results[i] = await createAccountLegacy(inputs[i]);
+            onProgress?.(i + 1, inputs.length);
+          }
+          return { results, notice };
+        }
+        const reason = notDeployed
+          ? 'Edge Function إنشاء الحسابات اختفت أثناء التنفيذ — ما أعدناش المحاولة بالطريقة القديمة عشان ما تتكررش حسابات؛ راجع الحسابات اللي اتعملت قبل إعادة الاستيراد'
+          : 'تعذر إنشاء الحسابات عبر Edge Function: ' + (error.message || error)
+            + ' — ما أعدناش المحاولة بالطريقة القديمة عشان ما تتكررش حسابات';
+        for (let i = start; i < inputs.length; i++) {
+          results[i] = { ok: false, reason };
+          onProgress?.(i + 1, inputs.length);
+        }
+        return { results };
+      }
+      const rows = Array.isArray(data?.results) ? data.results : null;
+      if (!rows || rows.length !== chunk.length) {
+        for (let i = start; i < inputs.length; i++) {
+          results[i] = { ok: false, reason: 'رد Edge Function غير مكتمل — راجع الحسابات اللي اتعملت قبل إعادة المحاولة عشان ما تتكررش' };
+          onProgress?.(i + 1, inputs.length);
+        }
+        return { results };
+      }
+      rows.forEach((r: any, j: number) => {
+        results[start + j] = r?.status === 'created'
+          ? { ok: true }
+          : r?.status === 'partial'
+            ? { ok: false, partial: true, reason: r.reason || 'اتعمل الحساب جزئيًا' }
+            : { ok: false, reason: r?.reason || 'تعذر إنشاء الحساب' };
+      });
+      done += chunk.length;
+      onProgress?.(done, inputs.length);
+    }
+    return { results };
   };
 
   const actions: Actions = {
@@ -478,24 +548,27 @@ export default function App() {
       await refresh(); return true;
     },
     createAccount: async (input) => {
-      const res = await createAccountInternal(input);
-      if (!res.ok) { say(res.reason || 'تعذر إنشاء الحساب'); return false; }
-      await refresh(); return true;
+      const { results, notice } = await createAccountsBatch([input]);
+      const res = results[0] || { ok: false, reason: 'تعذر إنشاء الحساب' };
+      if (!res.ok) { say(res.reason || 'تعذر إنشاء الحساب'); return { ok: false, notice }; }
+      await refresh(); return { ok: true, notice };
     },
     importAccounts: async (rows, onProgress) => {
       const created: ImportRow[] = []; const partial: (ImportRow & { note: string })[] = []; const failed: ImportError[] = [];
-      for (let i = 0; i < rows.length; i++) {
-        const r = rows[i];
-        const res = await createAccountInternal({ name: r.name, email: r.email, password: r.password, role: r.role, programId: r.programId, cohortId: r.cohortId, subjectIds: r.subjectIds });
+      const { results, notice } = await createAccountsBatch(
+        rows.map(r => ({ row: r.row, name: r.name, email: r.email, password: r.password, role: r.role, programId: r.programId, cohortId: r.cohortId, subjectIds: r.subjectIds })),
+        onProgress,
+      );
+      rows.forEach((r, i) => {
+        const res = results[i] || { ok: false, reason: 'تعذر إنشاء الحساب' };
         if (res.ok) created.push(r);
         // نجاح جزئي: الحساب اتعمل فعلًا — نحتفظ بالصف وكلمة السر
         // المتولدة في التقرير بدل ما تضيع ويتحسب فشلًا كاملًا.
         else if (res.partial) partial.push({ ...r, note: res.reason || 'اتعمل الحساب جزئيًا' });
         else failed.push({ row: r.row, email: r.email, reason: res.reason || 'تعذر إنشاء الحساب' });
-        onProgress(i + 1, rows.length);
-      }
+      });
       await refresh();
-      return { created, partial, failed };
+      return { created, partial, failed, notice };
     },
     deleteUser: async (id) => {
       if (!supabase) return false;
@@ -1585,6 +1658,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
   const [progress, setProgress] = useState('');
   const [done, setDone] = useState<ImportRow[] | null>(null);
   const [partial, setPartial] = useState<(ImportRow & { note: string })[]>([]);
+  const [notice, setNotice] = useState('');
 
   const downloadTemplate = async () => {
     const { default: writeExcelFile } = await import('write-excel-file/browser');
@@ -1606,7 +1680,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
   };
 
   const parseFile = async (file: File) => {
-    setDone(null); setPartial([]); setValid([]); setErrors([]); setFileName(file.name);
+    setDone(null); setPartial([]); setNotice(''); setValid([]); setErrors([]); setFileName(file.name);
     if (!/\.(xlsx|csv)$/i.test(file.name)) { say('الملف لازم يكون Excel بصيغة xlsx أو CSV'); return; }
     if (file.size > 2 * 1024 * 1024) { say('حجم الملف أكبر من 2 ميجا'); return; }
     setBusy(true);
@@ -1731,9 +1805,9 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
     if (!valid.length || busy) return;
     setBusy(true); setProgress(`جاري إنشاء الحسابات… 0 / ${valid.length}`);
     try {
-      const { created, partial: partialRows, failed } = await actions.importAccounts(valid, (doneCount, total) =>
+      const { created, partial: partialRows, failed, notice: importNotice } = await actions.importAccounts(valid, (doneCount, total) =>
         setProgress(`جاري إنشاء الحسابات… ${doneCount} / ${total}`));
-      setDone(created); setPartial(partialRows); setValid([]);
+      setDone(created); setPartial(partialRows); setNotice(importNotice || ''); setValid([]);
       if (failed.length) setErrors(prev => [...prev, ...failed]);
       say(created.length || partialRows.length
         ? `اتعمل ${created.length} حساب${partialRows.length ? ` و${partialRows.length} جزئيًا (كلمات سرهم في التقرير)` : ''}`
@@ -1782,6 +1856,7 @@ function BulkImport({ db, actions, say }: { db: DB; actions: Actions; say: (m: s
         <tbody>{errors.slice(0, 50).map((e, i) => <tr key={i}><td>{e.row}</td><td dir="ltr">{e.email}</td><td className="err">{e.reason}</td></tr>)}</tbody></table></div>}
       <button className="btn" disabled={!valid.length || busy} onClick={createAll}>{busy ? 'جاري الإنشاء…' : `إنشاء ${valid.length} حساب مرة واحدة`}</button>
     </>}
+    {notice && <p className="err" role="alert">⚠️ {notice}</p>}
     {done && <div className="importDone">
       <p className="ok">✅ اتعمل {done.length} حساب واتربطت موادهم{partial.length ? `، و${partial.length} حساب اتعمل جزئيًا (راجع حالتهم في التقرير — كلمات السر المتولدة محفوظة فيه)` : ''}. نزّل التقرير فيه الإيميلات وكلمات السر المتولدة لتوزيعها.</p>
       <button className="btn ghost" onClick={downloadReport}>تنزيل تقرير الإنشاء CSV</button>
@@ -1838,18 +1913,21 @@ function UsersAdmin({ db, actions, say, toggleEnroll }: { db: DB; actions: Actio
     }
     if (db.users.some(u => u.email === email) || db.registrationRequests.some(r => r.email === email)) { say('البريد مستخدم بالفعل أو له طلب قائم'); return; }
     setBusy(true);
-    let ok = false;
-    try { ok = await actions.createAccount({
-      name, email, password: snapshot.password, role: snapshot.role as 'doctor' | 'student',
-      programId: snapshot.role === 'student' ? snapshot.programId : undefined,
-      cohortId: snapshot.role === 'student' ? snapshot.cohortId : undefined,
-    }); }
+    let ok = false; let notice = '';
+    try {
+      const res = await actions.createAccount({
+        name, email, password: snapshot.password, role: snapshot.role as 'doctor' | 'student',
+        programId: snapshot.role === 'student' ? snapshot.programId : undefined,
+        cohortId: snapshot.role === 'student' ? snapshot.cohortId : undefined,
+      });
+      ok = res.ok; notice = res.notice || '';
+    }
     catch (e: any) { say('تعذر إنشاء الحساب: ' + (e?.message || e)); }
     finally { setBusy(false); }
     if (ok) {
       // تصفير كامل بما فيه البرنامج والفرقة عشان مفيش اختيار قديم يتسرب لحساب جديد
       setForm({ name: '', email: '', password: '', role: snapshot.role, programId: '', cohortId: '' });
-      say('اتضاف الحساب واتفعّل');
+      say(notice ? 'اتضاف الحساب واتفعّل. ⚠️ ' + notice : 'اتضاف الحساب واتفعّل');
     }
   };
 
