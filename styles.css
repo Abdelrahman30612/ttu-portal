@@ -154,3 +154,22 @@ a.mini{text-decoration:none;color:var(--ink);display:inline-block}
   .brand img{height:44px}
 }
 .captchaBox{margin:12px 0;display:flex;flex-direction:column;align-items:center;gap:6px}
+
+/* dashboard tabs: label + short description, clear active state */
+.tabs button{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:right;border-radius:8px 8px 0 0}
+.tabs button .tabLabel{font-size:15px}
+.tabs button .tabDesc{font-size:12px;font-weight:600;color:var(--muted);line-height:1.5}
+.tabs button:hover{color:var(--wine);background:var(--soft)}
+.tabs button.on{background:var(--wine);color:#fff;border-bottom-color:var(--gold)}
+.tabs button.on .tabDesc{color:#f3e7cf}
+.tabs button:focus-visible{outline:2px solid var(--gold2);outline-offset:2px}
+.check:has(input:disabled){opacity:.65;cursor:not-allowed}
+.subjectChips button .subjectBadge{margin-inline-start:6px}
+.subjectChips button.on .subjectBadge{background:rgba(255,255,255,.22);color:#fff}
+
+/* local DEV preview banner (?demo=...) — never in production build */
+.demoBanner{background:#1c1a17;color:#f3e7cf;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;padding:8px 24px;font-size:13px;font-weight:700}
+.demoLinks{display:flex;gap:8px;flex-wrap:wrap}
+.demoLinks a{color:#f3e7cf;text-decoration:none;border:1px solid rgba(243,231,207,.45);border-radius:99px;padding:3px 12px}
+.demoLinks a:hover{border-color:var(--gold2)}
+.demoLinks a.on{background:var(--gold);color:#1c1a17;border-color:var(--gold)}
